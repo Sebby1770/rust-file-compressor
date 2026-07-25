@@ -32,5 +32,8 @@ walkdir = "2"
 zstd = { version = "0.13.3", features = ["zstdmt"] }
 
 [dev-dependencies]
+assert_cmd = "2"
 filetime = "0.2.29"
+predicates = "3"
+proptest = "1"
 tempfile = "3.23.0"

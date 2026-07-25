@@ -12,8 +12,12 @@ env:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,6 +25,16 @@ jobs:
         run: cargo build --all-targets
       - name: Test
         run: cargo test --all-targets
+      - name: Pipe smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release
+          printf 'stdin/stdout roundtrip payload\n%.0s' {1..64} > sample.txt
+          ./target/release/rzc compress - -o - < sample.txt > sample.rzst
+          ./target/release/rzc decompress - -o - < sample.rzst > restored.txt
+          diff sample.txt restored.txt
+          ./target/release/rzc completions bash | grep -q _rzc
 
   clippy:
     name: Clippy
