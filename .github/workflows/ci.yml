@@ -34,7 +34,11 @@ jobs:
           ./target/release/rzc compress - -o - < sample.txt > sample.rzst
           ./target/release/rzc decompress - -o - < sample.rzst > restored.txt
           diff sample.txt restored.txt
-          ./target/release/rzc completions bash | grep -q _rzc
+          # Write completions to a file rather than piping: `... | grep -q`
+          # closes the pipe on first match, and the generator would then die
+          # with EPIPE (BrokenPipe) before finishing its write.
+          ./target/release/rzc completions bash > completions.bash
+          grep -q _rzc completions.bash
 
   clippy:
     name: Clippy

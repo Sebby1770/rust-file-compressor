@@ -799,6 +799,7 @@ dependencies = [
  "globset",
  "hex",
  "indicatif",
+ "libc",
  "predicates",
  "proptest",
  "rayon",

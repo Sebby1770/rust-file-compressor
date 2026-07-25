@@ -23,6 +23,7 @@ clap_complete = "4"
 globset = "0.4"
 hex = "0.4"
 indicatif = "0.17"
+libc = "0.2"
 rayon = "1.10"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

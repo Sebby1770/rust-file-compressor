@@ -391,7 +391,25 @@ struct BenchJson {
     summary: String,
 }
 
+/// Restore the default `SIGPIPE` disposition.
+///
+/// The Rust runtime sets `SIGPIPE` to `SIG_IGN`, so writing to a closed pipe
+/// (e.g. `rzc completions bash | head`, or any output piped into a consumer
+/// that exits early) surfaces as an `EPIPE` error that deep library code —
+/// clap_complete's generator, say — turns into a panic. Resetting to
+/// `SIG_DFL` makes the process terminate quietly on `SIGPIPE`, which is how
+/// every well-behaved Unix CLI handles a broken pipe.
+fn reset_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: `signal` with `SIG_DFL` is async-signal-safe and this runs once,
+    // before any threads are spawned.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> Result<()> {
+    reset_sigpipe();
     let cli = Cli::parse();
     let quiet = cli.quiet;
 
