@@ -15,6 +15,12 @@
   and the `dict` module (`train_dictionary`, `DEFAULT_MAX_DICT_SIZE`).
 
 ### Fixed
+
+- `rzc verify` could not check a dictionary-compressed file, yet its own error
+  told the user to "pass --dictionary <file>" — a flag `verify` did not have.
+  `verify` now accepts `--dictionary` (and `verify_file_dict` is exposed from
+  the library), so the advice the error gives is actually actionable.
+
 - **Denial of service on malformed pack archives** — every v3 member reader passed
   an attacker-controlled length straight to `vec![0; declared]`. A 69-byte archive
   declaring a 281 TB payload aborted the process (`memory allocation … failed`)

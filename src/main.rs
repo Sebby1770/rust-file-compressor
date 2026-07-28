@@ -17,9 +17,9 @@ use rust_file_compressor::{
     decompress_dir_recursive_ex, decompress_file_opts_dict, decompress_reader_dict,
     decompress_to_path_dict, default_decompressed_path, diff_archives, display_bytes, doctor,
     grep_archive, inspect_file, is_stdio_path, list_archive, pack_directory_opts, ratio_percent,
-    repack_archive, resolve_threads, seal_archive, unpack_archive_opts, verify_file, ArchiveInfo,
-    DiffResult, DiffStatus, IoStats, ListResult, PackInfo, PackOpts, Preset, UnpackOpts,
-    DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL,
+    repack_archive, resolve_threads, seal_archive, unpack_archive_opts, verify_file_dict,
+    ArchiveInfo, DiffResult, DiffStatus, IoStats, ListResult, PackInfo, PackOpts, Preset,
+    UnpackOpts, DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL,
 };
 use serde::Serialize;
 
@@ -250,6 +250,10 @@ enum Commands {
     Verify {
         /// .rzst file to verify.
         input: PathBuf,
+
+        /// Path to the trained zstd dictionary the input was compressed with.
+        #[arg(long, value_name = "FILE")]
+        dictionary: Option<PathBuf>,
     },
 
     /// Run self-tests (zstd + container roundtrips in memory / temp).
@@ -529,8 +533,9 @@ fn main() -> Result<()> {
         Commands::Info { input, json } => {
             run_info(&input, json)?;
         }
-        Commands::Verify { input } => {
-            run_verify(&input, quiet)?;
+        Commands::Verify { input, dictionary } => {
+            let dict = load_dictionary(dictionary.as_deref())?;
+            run_verify(&input, dict.as_deref(), quiet)?;
         }
         Commands::Doctor { json } => {
             run_doctor(json)?;
@@ -1264,7 +1269,7 @@ fn truncate_display(s: &str, max: usize) -> String {
     }
 }
 
-fn run_verify(input: &Path, quiet: bool) -> Result<()> {
+fn run_verify(input: &Path, dictionary: Option<&[u8]>, quiet: bool) -> Result<()> {
     let _ = quiet;
     let result = list_archive(input).ok();
     let total = match &result {
@@ -1287,7 +1292,7 @@ fn run_verify(input: &Path, quiet: bool) -> Result<()> {
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
 
     let start = Instant::now();
-    let written = verify_file(input, progress_ref)?;
+    let written = verify_file_dict(input, dictionary, progress_ref)?;
     if let Some(bar) = pb {
         bar.finish_and_clear();
     }

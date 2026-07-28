@@ -588,6 +588,26 @@ fn dict_train_then_roundtrip_with_dictionary() -> Result<()> {
         .assert()
         .success();
     assert_eq!(fs::read(&restored)?, fs::read(&input)?);
+
+    // `verify` must be able to act on the advice its own error gives. Without
+    // --dictionary it fails and names the flag; with it, verification passes.
+    // (Regression: the flag was missing from `verify`, so the error told the
+    // user to do something the subcommand could not do.)
+    rzc()
+        .arg("verify")
+        .arg(&archive)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--dictionary"));
+
+    rzc()
+        .arg("verify")
+        .arg(&archive)
+        .arg("--dictionary")
+        .arg(&dict)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("OK"));
     Ok(())
 }
 

@@ -76,6 +76,7 @@ rzc dict train samples/ -o corpus.dict --max-size 65536
 
 rzc compress record.json --dictionary corpus.dict
 rzc decompress record.json.rzst --dictionary corpus.dict
+rzc verify record.json.rzst --dictionary corpus.dict
 ```
 
 The dictionary is **not** stored in the container — keep it, or the data cannot be restored. Decompressing dictionary-compressed data without `--dictionary` fails with a hint naming the flag; the wrong dictionary reports a mismatch.
@@ -176,7 +177,7 @@ rzc bench large.txt --json
 | `--exclude GLOB` | compress `-r`, pack | Skip matching paths (repeatable) |
 | `--newer-than DAYS` | pack | Only files modified in the last N days |
 | `--dry-run` | compress | Estimate size without writing |
-| `--dictionary FILE` | compress, decompress | Trained zstd dictionary to use |
+| `--dictionary FILE` | compress, decompress, verify | Trained zstd dictionary to use |
 | `--max-size N` | dict train | Maximum dictionary size in bytes (default 112640) |
 | `--force` | compress, pack, unpack | Overwrite existing outputs |
 | `--skip-existing` | decompress, unpack | Do not overwrite existing files |

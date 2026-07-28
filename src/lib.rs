@@ -1035,14 +1035,28 @@ pub fn inspect_pack(path: &Path) -> Result<PackInfo> {
 
 /// Decompress to a sink, verifying original size and checksum (single-file only).
 pub fn verify_file(path: &Path, progress: Option<&ProgressFn<'_>>) -> Result<u64> {
+    verify_file_dict(path, None, progress)
+}
+
+/// Verify a container, optionally with the trained zstd dictionary its payload
+/// was compressed with.
+///
+/// Without the dictionary a dictionary-compressed payload cannot be decoded at
+/// all, so verifying one is impossible unless the dictionary is supplied.
+pub fn verify_file_dict(
+    path: &Path,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
     let version = peek_version(path)?;
     if version == VERSION_V3 {
-        // Verify every pack member.
+        // Pack members are never dictionary-compressed (pack has no
+        // --dictionary), so the plain path is always correct here.
         return verify_pack(path, progress);
     }
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = BufReader::new(file);
-    decompress_reader(reader, io::sink(), progress)
+    decompress_reader_dict(reader, io::sink(), dictionary, progress)
 }
 
 /// Verify all members of a pack archive.
