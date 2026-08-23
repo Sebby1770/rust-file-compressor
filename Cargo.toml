@@ -1,12 +1,12 @@
 [package]
 name = "rust-file-compressor"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "A fast Rust file compressor CLI with zstd compression, multi-file archives, zstd dictionaries, parallel directory mode, integrity checks, and zip benchmarking."
+description = "A fast Rust file compressor CLI with zstd, multi-file pack archives, authenticated encryption, streaming packs, dictionaries, and integrity checks."
 license = "MIT"
 readme = "README.md"
-keywords = ["compression", "zstd", "cli", "archive"]
-categories = ["command-line-utilities", "compression"]
+keywords = ["compression", "zstd", "cli", "archive", "encryption"]
+categories = ["command-line-utilities", "compression", "cryptography"]
 
 [lib]
 name = "rust_file_compressor"
@@ -17,13 +17,18 @@ name = "rzc"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1.0"
+argon2 = "0.5"
+blake3 = "1"
 clap = { version = "4.6.1", features = ["derive"] }
 clap_complete = "4"
+filetime = "0.2.29"
 globset = "0.4"
 hex = "0.4"
 indicatif = "0.17"
 libc = "0.2"
+rand = "0.8"
 rayon = "1.10"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -34,7 +39,6 @@ zstd = { version = "0.13.3", features = ["zstdmt"] }
 
 [dev-dependencies]
 assert_cmd = "2"
-filetime = "0.2.29"
 predicates = "3"
 proptest = "1"
 tempfile = "3.23.0"

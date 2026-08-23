@@ -2,30 +2,34 @@
 
 `rzc` is a fast Rust command-line compressor. It stores data in a compact `.rzst` container and uses [zstd](https://facebook.github.io/zstd/) to beat classic `zip -9` on both speed and compression ratio for text-heavy inputs.
 
-**Version:** 0.6.0
+**Version:** 0.7.0
 
 ## Features
 
 - **Library + CLI** — core API in `rust_file_compressor`, binary `rzc`
 - **Single-file format v2** — RZC1 magic, version, level, original size, **SHA-256**
 - **Multi-file pack archives (v3)** — `pack` / `unpack` directory trees into one `.rzst`
+- **Streaming pack (v4)** — append-friendly members, optional mtime/mode, `pack --streaming`
+- **Authenticated encryption (v5)** — AES-256-GCM of a v2 container, Argon2id KDF
 - **zstd dictionaries** — `dict train` builds a dictionary from a corpus of similar files; `--dictionary` uses it on compress/decompress for far better ratios on many small files
 - **Parallel directory mode** — recursive compress fans out across cores with [rayon](https://docs.rs/rayon)
 - **Selective unpack** — `--only path` and `--strip-components N`
-- **`cat` / `diff`** — stream one member to stdout; compare two archives by checksums
+- **`update` / `merge`** — add/replace/delete pack members; concatenate packs (later wins)
+- **`cat` / `diff` / `tree` / `grep`** — stream one member; compare archives; tree view; search text
+- **`serve`** — tiny localhost HTTP browser for pack archives
 - **Backward compatible** — still reads version 1 files (no checksum)
 - **`list` / `info`** — inspect members, sizes, ratios (optional `--json`)
-- **Integrity** — `verify` decompresses to a sink and checks size + checksum (single + pack)
+- **Integrity** — `verify` decompresses to a sink; `seal` / `check` sidecars (SHA-256 or BLAKE3)
 - **Recursive mode** — compress/decompress whole directory trees (`-r`) with `--exclude` globs and a ratio summary table
 - **Dry-run** — `--dry-run` estimates compressed size without writing
 - **`--force` / `--skip-existing`** — control overwrite behaviour
 - **Age filter** — pack with `--newer-than DAYS`
 - **Stdin/stdout** — use `-` as input or output
-- **Presets** — `--preset fast|balanced|max` → levels 3 / 12 / 19
-- **Progress bars** — via `indicatif` on large files and multi-file packs when stderr is a TTY
+- **Presets** — `--preset fast|balanced|max|adaptive` → levels 3 / 12 / 19 / sample
+- **Progress** — human bars on a TTY; `--progress json` writes JSON lines to stderr; `-q` hides bars
 - **Shell completions** — `rzc completions bash|zsh|fish|…`
 - **Benchmark** — compare against `zip -9` (`--json` supported)
-- **`doctor`** — self-test zstd + container roundtrips
+- **`doctor`** — self-test zstd + container roundtrips (v2/v3/v4/v5)
 - **Multi-threaded zstd** — worker threads auto-selected (capped at 8 by default)
 
 ## Install
@@ -47,7 +51,23 @@ cargo run --release -- --help
 rzc tree bundle.rzst
 rzc grep "TODO" bundle.rzst --max-size 1048576
 rzc seal archive.rzst && rzc check archive.rzst
+rzc seal archive.rzst --blake3 && rzc check archive.rzst
 rzc repack in.rzst -o out.rzst --exclude "*.tmp" --force
+```
+
+### Update, merge, serve, encryption (0.7)
+
+```sh
+rzc pack myproject/ -o bundle.rzst --streaming
+rzc update bundle.rzst --add extra.txt --name path/in/archive.txt --force
+rzc update bundle.rzst --delete path/in/archive.txt --force
+rzc merge a.rzst b.rzst -o out.rzst
+rzc serve bundle.rzst --port 8733
+
+# Authenticated encryption (password from the environment, never argv)
+export RZC_PASSWORD='…'
+rzc compress secret.txt -o secret.rzst --password-env RZC_PASSWORD
+rzc decompress secret.rzst -o secret.txt --password-env RZC_PASSWORD
 ```
 
 ## Usage
@@ -59,12 +79,38 @@ rzc compress large.txt
 rzc compress large.txt -o archive.rzst --force
 rzc compress large.txt --level 5 --threads 4
 rzc compress large.txt --preset max
+rzc compress large.txt --preset adaptive
 rzc compress large.txt --dry-run
 rzc compress data/ --recursive
 rzc compress data/ -r --exclude 'target' --exclude '*.git*'
 ```
 
 Recursive compress prints a **ratio table** (per file + TOTAL) and compresses independent files in parallel across cores.
+
+`--preset adaptive` samples the first 64 KiB, compresses it at level 3 and 15, and keeps 3 unless 15 is at least 5% smaller.
+
+### Encryption
+
+v5 wraps a complete **v2** container in AES-256-GCM. The 16-byte GCM tag is part of the ciphertext (`aes-gcm` appends it). Decrypting yields a normal v2 archive.
+
+```sh
+export RZC_PASSWORD='a long passphrase'
+rzc compress report.txt -o report.rzst --password-env RZC_PASSWORD
+rzc decompress report.rzst -o report.txt --password-env RZC_PASSWORD
+# or: --password-file /path/to/secret  (first line, trailing newline stripped)
+```
+
+A wrong password fails with `incorrect password or corrupted ciphertext` — it does not panic. The password is never written to logs.
+
+Default Argon2id parameters (intentionally light so tests and laptops stay fast):
+
+| Param | Default | Notes |
+|-------|---------|-------|
+| `m_cost` | 4096 KiB (4 MiB) | Raise for production if you can spare RAM |
+| `t_cost` | 2 | Iterations |
+| `p_cost` | 1 | Lanes |
+
+The KDF id in the header is `1` (argon2id). Encryption is **authenticated**; bit-flips fail closed.
 
 ### Dictionaries
 
@@ -79,7 +125,7 @@ rzc decompress record.json.rzst --dictionary corpus.dict
 rzc verify record.json.rzst --dictionary corpus.dict
 ```
 
-The dictionary is **not** stored in the container — keep it, or the data cannot be restored. Decompressing dictionary-compressed data without `--dictionary` fails with a hint naming the flag; the wrong dictionary reports a mismatch.
+The dictionary is **not** stored in the container — keep it, or the data cannot be restored. Decompressing dictionary-compressed data without `--dictionary` fails with a hint naming the flag; the wrong dictionary reports a mismatch. Encryption does not embed the dictionary either.
 
 ### Decompress
 
@@ -90,6 +136,8 @@ rzc decompress data/ --recursive
 rzc decompress archive.rzst --skip-existing
 ```
 
+v5 encrypted archives are detected automatically and require `--password-env` or `--password-file`.
+
 ### Pack / unpack (multi-file archive)
 
 ```sh
@@ -97,6 +145,7 @@ rzc pack myproject/ -o bundle.rzst
 rzc pack myproject/ --exclude target --exclude '.git' --preset fast
 rzc pack myproject/ --newer-than 7 -o recent.rzst
 rzc pack myproject/ -o bundle.rzst --force
+rzc pack myproject/ -o bundle.rzst --streaming   # format v4
 
 rzc unpack bundle.rzst -o restored/
 rzc unpack bundle.rzst -o restored/ --only src/main.rs
@@ -105,7 +154,21 @@ rzc unpack bundle.rzst -o restored/ --skip-existing
 rzc unpack bundle.rzst -o restored/ --force
 ```
 
-### Cat / diff
+v4 members may record Unix `mtime` and `mode`; unpack restores them when present.
+
+### Update / merge
+
+```sh
+rzc update bundle.rzst --add extra.txt --name path/in/archive.txt --force
+rzc update bundle.rzst --delete path/in/archive.txt --force
+
+rzc merge a.rzst b.rzst -o out.rzst
+rzc merge a.rzst b.rzst -o out.rzst --streaming --force
+```
+
+Update rewrites the archive (temp + rename with `--force`). Existing compressed blobs are copied; only new files are recompressed. Merge concatenates packs; on a path collision the **later** archive wins. Inputs may be v3 or v4; output is v3 unless `--streaming`.
+
+### Cat / diff / serve
 
 ```sh
 # Stream one pack member to stdout
@@ -117,6 +180,11 @@ rzc cat large.txt.rzst
 # Compare two archives (exit 1 if they differ)
 rzc diff a.rzst b.rzst
 rzc diff a.rzst b.rzst --json
+
+# HTTP listing on 127.0.0.1:8733
+rzc serve bundle.rzst --port 8733
+# GET /          HTML member list (paths escaped)
+# GET /raw/<path> decompressed member (path traversal rejected)
 ```
 
 ### List, info, verify, doctor, completions
@@ -169,22 +237,29 @@ rzc bench large.txt --json
 
 | Flag | Applies to | Description |
 |------|------------|-------------|
-| `-o`, `--output` | compress, decompress, pack, unpack | Output path / directory |
+| `-o`, `--output` | compress, decompress, pack, unpack, merge | Output path / directory |
 | `-l`, `--level` | compress, pack, bench | zstd level 1–22 (overrides preset) |
-| `--preset` | compress, pack | `fast` (3), `balanced` (12), `max` (19) |
+| `--preset` | compress, pack | `fast` (3), `balanced` (12), `max` (19), `adaptive` |
 | `-t`, `--threads` | compress, pack, bench | zstd worker threads (`0` = auto) |
 | `-r`, `--recursive` | compress, decompress | Process a directory tree |
-| `--exclude GLOB` | compress `-r`, pack | Skip matching paths (repeatable) |
+| `--exclude GLOB` | compress `-r`, pack, repack | Skip matching paths (repeatable) |
 | `--newer-than DAYS` | pack | Only files modified in the last N days |
+| `--streaming` | pack, merge, update | Write format v4 |
 | `--dry-run` | compress | Estimate size without writing |
 | `--dictionary FILE` | compress, decompress, verify | Trained zstd dictionary to use |
-| `--max-size N` | dict train | Maximum dictionary size in bytes (default 112640) |
-| `--force` | compress, pack, unpack | Overwrite existing outputs |
+| `--password-env VAR` | global | Password from environment (v5) |
+| `--password-file FILE` | global | Password from file, first line (v5) |
+| `--progress json` | global | JSON progress lines on stderr |
+| `-q`, `--quiet` | global | Suppress progress bars / extra chatter |
+| `--max-size N` | dict train / grep | Max dictionary size, or grep member cap |
+| `--force` | compress, pack, unpack, update, merge | Overwrite existing outputs |
 | `--skip-existing` | decompress, unpack | Do not overwrite existing files |
 | `--only PATH` | unpack | Extract a single member |
 | `--strip-components N` | unpack | Strip N leading path components |
+| `--blake3` | seal | Write a BLAKE3 sidecar |
 | `--json` | info, list, pack, unpack, diff, bench, doctor | Machine-readable output |
 | `--keep-artifacts` | bench | Keep temporary `.rzst` / `.zip` files |
+| `--port` / `--host` | serve | Bind address (default `127.0.0.1:8733`) |
 
 ## Container format
 
@@ -219,7 +294,52 @@ Offset  Size  Field
               compressed_bytes (raw zstd frame)
 ```
 
-Paths are relative, use `/`, and must not contain `..`. Unpack rejects path traversal.
+Paths are relative, use `/`, and must not contain `..`. Unpack rejects path traversal. Declared lengths are read through a bounded reader (hostile huge lengths are ordinary errors, not allocator aborts).
+
+### Version 4 (streaming pack)
+
+```text
+Offset  Size  Field
+0       4     Magic "RZC1"
+4       1     Version = 4
+5       4     Compression level (little-endian i32)
+9       4     reserved = 0 (u32 LE)
+13      …     Repeated members:
+              record_tag u8 = 1
+              path_len (u32 LE), path (UTF-8, `/`)
+              original_len (u64 LE)
+              sha256 (32)
+              mtime (u64 LE, unix seconds; 0 = unset)
+              mode (u32 LE, unix mode; 0 = unset)
+              compressed_len (u64 LE)
+              compressed bytes (raw zstd frame)
+…       terminator:
+              record_tag u8 = 0
+              file_count (u32 LE)
+              archive sha256 of all member checksums concatenated (32)
+```
+
+Same path rules and allocation bounds as v3.
+
+### Version 5 (encrypted single-file)
+
+Ciphertext is AES-256-GCM of the **entire v2 container** (magic through zstd frame). The 16-byte GCM tag is appended by `aes-gcm` and included in `inner_len`.
+
+```text
+Offset  Size  Field
+0       4     Magic "RZC1"
+4       1     Version = 5
+5       1     kdf_id = 1 (argon2id)
+6       4     m_cost (u32 LE, KiB)
+10      4     t_cost (u32 LE)
+14      4     p_cost (u32 LE)
+18      16    salt
+34      12    nonce
+46      8     inner_len (u64 LE) — ciphertext length including 16-byte tag
+54      …     ciphertext (AES-256-GCM of a v2 archive)
+```
+
+Decrypt → standard v2 → decompress as usual.
 
 ### Version 1 (legacy single-file, read-only)
 
@@ -232,7 +352,7 @@ Offset  Size  Field
 17      …     zstd frame
 ```
 
-On decompress, size is always checked. For v2/v3, the SHA-256 of the restored payload must match; a mismatch fails with a clear error.
+On decompress, size is always checked. For v2/v3/v4, the SHA-256 of the restored payload must match; a mismatch fails with a clear error.
 
 ## Library usage
 

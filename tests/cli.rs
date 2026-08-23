@@ -66,6 +66,9 @@ fn help_lists_every_subcommand() {
         "check",
         "repack",
         "bench",
+        "update",
+        "merge",
+        "serve",
     ] {
         assert!(help.contains(sub), "--help output is missing `{sub}`");
     }
@@ -676,6 +679,282 @@ fn recursive_compress_rejects_a_plain_file() -> Result<()> {
         .assert()
         .failure()
         .stderr(predicate::str::contains("directory"));
+    Ok(())
+}
+
+#[test]
+fn encrypt_roundtrip_and_wrong_password() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("sample.txt");
+    let archive = temp.path().join("sample.rzst");
+    let restored = temp.path().join("out.txt");
+    fs::write(&input, sample_text())?;
+
+    rzc()
+        .env("RZC_PASSWORD", "cli-secret")
+        .arg("compress")
+        .arg(&input)
+        .arg("-o")
+        .arg(&archive)
+        .args(["--password-env", "RZC_PASSWORD"])
+        .assert()
+        .success();
+
+    rzc()
+        .arg("info")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("5"));
+
+    rzc()
+        .env("RZC_PASSWORD", "wrong")
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-o")
+        .arg(temp.path().join("nope.txt"))
+        .args(["--password-env", "RZC_PASSWORD"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("incorrect password"));
+
+    rzc()
+        .env("RZC_PASSWORD", "cli-secret")
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-o")
+        .arg(&restored)
+        .args(["--password-env", "RZC_PASSWORD"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&restored)?, sample_text());
+    Ok(())
+}
+
+#[test]
+fn streaming_pack_roundtrip() -> Result<()> {
+    let temp = tempdir()?;
+    let tree = temp.path().join("tree");
+    make_tree(&tree)?;
+    let archive = temp.path().join("bundle.rzst");
+    let dest = temp.path().join("out");
+
+    rzc()
+        .arg("pack")
+        .arg(&tree)
+        .arg("-o")
+        .arg(&archive)
+        .arg("--streaming")
+        .assert()
+        .success();
+
+    rzc().arg("list").arg(&archive).assert().success().stdout(
+        predicate::str::contains("Version:         4").and(predicate::str::contains("main.rs")),
+    );
+
+    rzc().arg("verify").arg(&archive).assert().success();
+
+    rzc()
+        .arg("unpack")
+        .arg(&archive)
+        .arg("-o")
+        .arg(&dest)
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dest.join("notes.txt"))?,
+        fs::read(tree.join("notes.txt"))?
+    );
+    Ok(())
+}
+
+#[test]
+fn update_add_and_delete_members() -> Result<()> {
+    let temp = tempdir()?;
+    let tree = temp.path().join("tree");
+    make_tree(&tree)?;
+    let archive = temp.path().join("bundle.rzst");
+    rzc()
+        .arg("pack")
+        .arg(&tree)
+        .arg("-o")
+        .arg(&archive)
+        .assert()
+        .success();
+
+    let extra = temp.path().join("extra.txt");
+    fs::write(&extra, b"extra member\n")?;
+    rzc()
+        .arg("update")
+        .arg(&archive)
+        .arg("--add")
+        .arg(&extra)
+        .args(["--name", "path/in/archive.txt"])
+        .arg("--force")
+        .assert()
+        .success();
+
+    rzc()
+        .arg("list")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("path/in/archive.txt"));
+
+    rzc()
+        .arg("update")
+        .arg(&archive)
+        .args(["--delete", "notes.txt"])
+        .arg("--force")
+        .assert()
+        .success();
+
+    rzc()
+        .arg("list")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("notes.txt").not());
+    Ok(())
+}
+
+#[test]
+fn merge_collision_later_wins() -> Result<()> {
+    let temp = tempdir()?;
+    let a_dir = temp.path().join("a");
+    let b_dir = temp.path().join("b");
+    fs::create_dir_all(&a_dir)?;
+    fs::create_dir_all(&b_dir)?;
+    fs::write(a_dir.join("shared.txt"), b"from-a")?;
+    fs::write(a_dir.join("only_a.txt"), b"a")?;
+    fs::write(b_dir.join("shared.txt"), b"from-b")?;
+    fs::write(b_dir.join("only_b.txt"), b"b")?;
+    let a = temp.path().join("a.rzst");
+    let b = temp.path().join("b.rzst");
+    let merged = temp.path().join("merged.rzst");
+    let dest = temp.path().join("out");
+    rzc()
+        .arg("pack")
+        .arg(&a_dir)
+        .arg("-o")
+        .arg(&a)
+        .assert()
+        .success();
+    rzc()
+        .arg("pack")
+        .arg(&b_dir)
+        .arg("-o")
+        .arg(&b)
+        .assert()
+        .success();
+    rzc()
+        .arg("merge")
+        .arg(&a)
+        .arg(&b)
+        .arg("-o")
+        .arg(&merged)
+        .assert()
+        .success();
+    rzc()
+        .arg("unpack")
+        .arg(&merged)
+        .arg("-o")
+        .arg(&dest)
+        .assert()
+        .success();
+    assert_eq!(fs::read(dest.join("shared.txt"))?, b"from-b");
+    assert_eq!(fs::read(dest.join("only_a.txt"))?, b"a");
+    Ok(())
+}
+
+#[test]
+fn adaptive_preset_writes_valid_archive() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("sample.txt");
+    let archive = temp.path().join("sample.rzst");
+    let restored = temp.path().join("out.txt");
+    fs::write(&input, sample_text())?;
+    rzc()
+        .arg("compress")
+        .arg(&input)
+        .arg("-o")
+        .arg(&archive)
+        .args(["--preset", "adaptive"])
+        .assert()
+        .success();
+    rzc().arg("verify").arg(&archive).assert().success();
+    rzc()
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-o")
+        .arg(&restored)
+        .assert()
+        .success();
+    assert_eq!(fs::read(&restored)?, sample_text());
+    Ok(())
+}
+
+#[test]
+fn serve_lists_a_member() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let temp = tempdir()?;
+    let tree = temp.path().join("tree");
+    make_tree(&tree)?;
+    let archive = temp.path().join("bundle.rzst");
+    rzc()
+        .arg("pack")
+        .arg(&tree)
+        .arg("-o")
+        .arg(&archive)
+        .assert()
+        .success();
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rzc"))
+        .arg("serve")
+        .arg(&archive)
+        .args(["--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut line = Vec::new();
+    let mut byte = [0_u8; 1];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !line.contains(&b'\n') && std::time::Instant::now() < deadline {
+        match stdout.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => line.push(byte[0]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = child.kill();
+                return Err(err.into());
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&line);
+    let url = text
+        .trim()
+        .strip_prefix("Listening on ")
+        .unwrap_or("")
+        .trim_end_matches('/');
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "unexpected listen line: {text}"
+    );
+    let addr = url.trim_start_matches("http://");
+
+    let mut stream = TcpStream::connect(addr)?;
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body)?;
+    let page = String::from_utf8_lossy(&body);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(page.contains("notes.txt"), "listing missing member: {page}");
     Ok(())
 }
 
