@@ -1,0 +1,786 @@
+//! Single-file compress / decompress / verify / inspect (v1/v2, plus v5 wrappers).
+
+use std::{
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Cursor, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
+
+use crate::crypto::{
+    encrypt_bytes, inspect_encrypted, maybe_decrypt_container, EncryptParams, EncryptionInfo,
+};
+use crate::format::{
+    annotate_decode_error, peek_version, read_header, write_header_v2, zstd_compress_raw, Header,
+    HASH_LEN, VERSION_V5,
+};
+use crate::progress::{copy_with_progress, ProgressFn};
+use crate::util::{
+    append_suffix, build_exclude_set, check_overwrite, default_decompressed_path,
+    ensure_parent_dir, is_excluded, ratio_percent, serialize_path, sha256,
+};
+
+/// Default zstd level for the balanced preset / CLI default.
+pub const DEFAULT_LEVEL: i32 = 12;
+
+/// Bytes sampled by the adaptive preset.
+pub const ADAPTIVE_SAMPLE_SIZE: usize = 64 * 1024;
+const ADAPTIVE_FAST_LEVEL: i32 = 3;
+const ADAPTIVE_HIGH_LEVEL: i32 = 15;
+const ADAPTIVE_MIN_IMPROVEMENT: f64 = 0.05;
+
+/// Compression quality presets mapped to zstd levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Fast,
+    Balanced,
+    Max,
+    Adaptive,
+}
+
+impl Preset {
+    /// zstd compression level for this preset.
+    ///
+    /// [`Preset::Adaptive`] returns the fast level (3); callers should use
+    /// [`choose_adaptive_level`] once a sample is available.
+    pub fn level(self) -> i32 {
+        match self {
+            Preset::Fast => 3,
+            Preset::Balanced => 12,
+            Preset::Max => 19,
+            Preset::Adaptive => ADAPTIVE_FAST_LEVEL,
+        }
+    }
+
+    /// Parse from a CLI string (`fast`, `balanced`, `max`, `adaptive`).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "fast" => Ok(Preset::Fast),
+            "balanced" => Ok(Preset::Balanced),
+            "max" => Ok(Preset::Max),
+            "adaptive" => Ok(Preset::Adaptive),
+            other => bail!("unknown preset '{other}'; expected fast|balanced|max|adaptive"),
+        }
+    }
+
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Preset::Adaptive)
+    }
+}
+
+/// Summary of a single-file compressed archive (for `info` and programmatic inspection).
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveInfo {
+    pub header: Header,
+    pub compressed_size: u64,
+    #[serde(serialize_with = "serialize_path")]
+    pub path: PathBuf,
+    /// `"single"` for v1/v2, `"encrypted"` for v5.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<EncryptionInfo>,
+}
+
+impl ArchiveInfo {
+    /// Compression ratio as a percentage of original size.
+    pub fn ratio_percent(&self) -> f64 {
+        ratio_percent(self.compressed_size, self.header.original_len)
+    }
+}
+
+/// Result statistics for a compress/decompress operation.
+#[derive(Debug, Clone, Serialize)]
+pub struct IoStats {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    #[serde(serialize_with = "serialize_path")]
+    pub output_path: PathBuf,
+}
+
+/// Dry-run estimate of compressed size (no files written).
+#[derive(Debug, Clone, Serialize)]
+pub struct DryRunStats {
+    pub input_bytes: u64,
+    pub estimated_compressed_bytes: u64,
+    pub ratio_percent: f64,
+    #[serde(serialize_with = "serialize_path")]
+    pub input_path: PathBuf,
+}
+
+/// Write that discards data but counts bytes written (for dry-run).
+#[derive(Default)]
+pub struct CountingSink {
+    pub bytes: u64,
+}
+
+impl Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Sample the first 64 KiB and pick level 3 vs 15.
+///
+/// If level 15 is less than 5% smaller, keep 3.
+pub fn choose_adaptive_level(data: &[u8]) -> Result<i32> {
+    let sample = if data.len() > ADAPTIVE_SAMPLE_SIZE {
+        &data[..ADAPTIVE_SAMPLE_SIZE]
+    } else {
+        data
+    };
+    if sample.is_empty() {
+        return Ok(ADAPTIVE_FAST_LEVEL);
+    }
+    let fast = zstd_compress_raw(sample, ADAPTIVE_FAST_LEVEL, 1)?;
+    let high = zstd_compress_raw(sample, ADAPTIVE_HIGH_LEVEL, 1)?;
+    let baseline = fast.len() as f64;
+    if baseline == 0.0 {
+        return Ok(ADAPTIVE_FAST_LEVEL);
+    }
+    let improvement = (baseline - high.len() as f64) / baseline;
+    if improvement >= ADAPTIVE_MIN_IMPROVEMENT {
+        Ok(ADAPTIVE_HIGH_LEVEL)
+    } else {
+        Ok(ADAPTIVE_FAST_LEVEL)
+    }
+}
+
+/// Compress `reader` into `writer` using the v2 container format.
+///
+/// The full input is hashed with SHA-256 while being compressed. Because the
+/// header must record `original_len` and the checksum up front, the input is
+/// fully read into memory first.
+pub fn compress_reader(
+    mut reader: impl Read,
+    writer: impl Write,
+    level: i32,
+    threads: u32,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let mut data = Vec::new();
+    reader
+        .read_to_end(&mut data)
+        .context("reading input for compression")?;
+    compress_bytes(&data, writer, level, threads, progress)
+}
+
+/// Compress an in-memory buffer into the v2 `.rzst` format.
+pub fn compress_bytes(
+    data: &[u8],
+    writer: impl Write,
+    level: i32,
+    threads: u32,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    compress_bytes_dict(data, writer, level, threads, None, progress)
+}
+
+/// Compress an in-memory buffer, optionally with a trained zstd dictionary.
+///
+/// The v2 container is unchanged: a dictionary-compressed payload is still a
+/// standard zstd frame, it simply needs the same dictionary to decode. The
+/// dictionary is deliberately not stored in the container — see `rzc dict`.
+pub fn compress_bytes_dict(
+    data: &[u8],
+    mut writer: impl Write,
+    level: i32,
+    threads: u32,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let original_len = data.len() as u64;
+    let checksum = sha256(data);
+
+    write_header_v2(&mut writer, level, original_len, checksum)?;
+
+    let mut encoder = match dictionary {
+        Some(dict) => zstd::stream::Encoder::with_dictionary(writer, level, dict)
+            .with_context(|| format!("creating zstd encoder with dictionary at level {level}"))?,
+        None => zstd::stream::Encoder::new(writer, level)
+            .with_context(|| format!("creating zstd encoder at level {level}"))?,
+    };
+    if threads > 1 {
+        encoder
+            .multithread(threads)
+            .with_context(|| format!("enabling {threads} zstd worker threads"))?;
+    }
+
+    copy_with_progress(&mut Cursor::new(data), &mut encoder, original_len, progress)
+        .context("compressing data")?;
+    let mut writer = encoder.finish().context("finishing zstd frame")?;
+    writer.flush().context("flushing compressed output")?;
+    Ok(original_len)
+}
+
+/// Compress then wrap in a v5 encrypted container.
+#[allow(clippy::too_many_arguments)]
+pub fn compress_bytes_encrypted(
+    data: &[u8],
+    mut writer: impl Write,
+    level: i32,
+    threads: u32,
+    dictionary: Option<&[u8]>,
+    password: &[u8],
+    params: &EncryptParams,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let mut v2 = Vec::new();
+    compress_bytes_dict(data, &mut v2, level, threads, dictionary, progress)?;
+    let v5 = encrypt_bytes(&v2, password, params)?;
+    writer
+        .write_all(&v5)
+        .context("writing encrypted container")?;
+    writer.flush()?;
+    Ok(data.len() as u64)
+}
+
+/// Estimate compressed size without writing an output file.
+pub fn compress_bytes_dry_run(data: &[u8], level: i32, threads: u32) -> Result<DryRunStats> {
+    let mut sink = CountingSink::default();
+    compress_bytes(data, &mut sink, level, threads, None)?;
+    let input_bytes = data.len() as u64;
+    Ok(DryRunStats {
+        input_bytes,
+        estimated_compressed_bytes: sink.bytes,
+        ratio_percent: ratio_percent(sink.bytes, input_bytes),
+        input_path: PathBuf::from("<memory>"),
+    })
+}
+
+/// Dry-run compress a filesystem path (no output written).
+pub fn compress_file_dry_run(input: &Path, level: i32, threads: u32) -> Result<DryRunStats> {
+    let data = fs::read(input).with_context(|| format!("reading input {}", input.display()))?;
+    let mut stats = compress_bytes_dry_run(&data, level, threads)?;
+    stats.input_path = input.to_path_buf();
+    Ok(stats)
+}
+
+/// Compress a filesystem path to another path.
+///
+/// Overwrites `output` if it already exists. Prefer [`compress_file_opts`] to
+/// control overwrite behaviour.
+pub fn compress_file(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    compress_file_opts(input, output, level, threads, true, progress)
+}
+
+/// Compress a filesystem path with overwrite control.
+///
+/// When `force` is false and `output` already exists, returns an error.
+pub fn compress_file_opts(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    force: bool,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    compress_file_opts_dict(input, output, level, threads, force, None, progress)
+}
+
+/// Compress a file, optionally with a trained zstd dictionary.
+#[allow(clippy::too_many_arguments)]
+pub fn compress_file_opts_dict(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    force: bool,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    check_overwrite(output, force)?;
+
+    let data = fs::read(input).with_context(|| format!("reading input {}", input.display()))?;
+    let input_bytes = data.len() as u64;
+
+    ensure_parent_dir(output)?;
+
+    let out_file =
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?;
+    let writer = BufWriter::new(out_file);
+    compress_bytes_dict(&data, writer, level, threads, dictionary, progress)?;
+
+    let output_bytes = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+
+    Ok(IoStats {
+        input_bytes,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Compress a file into a v5 encrypted container.
+#[allow(clippy::too_many_arguments)]
+pub fn compress_file_encrypted(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    force: bool,
+    dictionary: Option<&[u8]>,
+    password: &[u8],
+    params: &EncryptParams,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    check_overwrite(output, force)?;
+    let data = fs::read(input).with_context(|| format!("reading input {}", input.display()))?;
+    let input_bytes = data.len() as u64;
+    ensure_parent_dir(output)?;
+    let writer = BufWriter::new(
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?,
+    );
+    compress_bytes_encrypted(
+        &data, writer, level, threads, dictionary, password, params, progress,
+    )?;
+    let output_bytes = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+    Ok(IoStats {
+        input_bytes,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Compress from a `Read` that may already be buffered (e.g. stdin).
+/// Fully loads the input into memory for correct v2 headers.
+pub fn compress_to_path(
+    mut reader: impl Read,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    let mut data = Vec::new();
+    reader
+        .read_to_end(&mut data)
+        .context("reading input for compression")?;
+    let input_bytes = data.len() as u64;
+
+    ensure_parent_dir(output)?;
+    let writer = BufWriter::new(
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?,
+    );
+    compress_bytes(&data, writer, level, threads, progress)?;
+
+    let output_bytes = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+
+    Ok(IoStats {
+        input_bytes,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Decompress a `.rzst` stream into `writer`, verifying size and checksum.
+///
+/// Returns the number of decompressed bytes written.
+pub fn decompress_reader(
+    reader: impl Read,
+    writer: impl Write,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    decompress_reader_dict(reader, writer, None, progress)
+}
+
+/// Decompress a `.rzst` stream, optionally with the trained zstd dictionary the
+/// payload was compressed with.
+///
+/// Dictionary-compressed data cannot be restored without its dictionary; the
+/// error names `--dictionary` so the fix is obvious.
+pub fn decompress_reader_dict(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let header = read_header(&mut reader)?;
+    let mut decoder = match dictionary {
+        Some(dict) => zstd::stream::Decoder::with_dictionary(BufReader::new(reader), dict)
+            .context("creating zstd decoder with dictionary")?,
+        None => zstd::stream::Decoder::new(reader).context("creating zstd decoder")?,
+    };
+
+    let mut hasher = Sha256::new();
+    let total_hint = header.original_len;
+    let mut written: u64 = 0;
+    let mut buf = [0_u8; 64 * 1024];
+
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|err| annotate_decode_error(err, dictionary.is_some()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .context("writing decompressed data")?;
+        hasher.update(&buf[..n]);
+        written += n as u64;
+        if let Some(cb) = progress {
+            cb(written, total_hint);
+        }
+    }
+    writer.flush().context("flushing decompressed output")?;
+
+    if written != header.original_len {
+        bail!(
+            "decompressed size mismatch: expected {}, wrote {}",
+            header.original_len,
+            written
+        );
+    }
+
+    if let Some(expected) = header.checksum {
+        let actual: [u8; HASH_LEN] = hasher.finalize().into();
+        if actual != expected {
+            bail!(
+                "checksum mismatch: expected {}, got {}",
+                hex::encode(expected),
+                hex::encode(actual)
+            );
+        }
+    }
+
+    Ok(written)
+}
+
+/// Decrypt a v5 container then decompress the inner v2 payload.
+pub fn decompress_bytes_encrypted(
+    data: &[u8],
+    writer: impl Write,
+    password: &[u8],
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let inner = crate::crypto::decrypt_bytes(data, password)?;
+    decompress_reader_dict(Cursor::new(inner), writer, dictionary, progress)
+}
+
+/// Decompress a filesystem path to another path.
+pub fn decompress_file(
+    input: &Path,
+    output: &Path,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    decompress_file_opts(input, output, false, progress)
+}
+
+/// Decompress with options (e.g. skip existing).
+pub fn decompress_file_opts(
+    input: &Path,
+    output: &Path,
+    skip_existing: bool,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    decompress_file_opts_dict(input, output, skip_existing, None, progress)
+}
+
+/// Decompress a file, optionally with the dictionary it was compressed with.
+pub fn decompress_file_opts_dict(
+    input: &Path,
+    output: &Path,
+    skip_existing: bool,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    if skip_existing && output.exists() {
+        let input_bytes = fs::metadata(input)
+            .with_context(|| format!("reading metadata for {}", input.display()))?
+            .len();
+        let output_bytes = fs::metadata(output)
+            .with_context(|| format!("reading metadata for {}", output.display()))?
+            .len();
+        return Ok(IoStats {
+            input_bytes,
+            output_bytes,
+            output_path: output.to_path_buf(),
+        });
+    }
+
+    let version = peek_version(input)?;
+    if version == VERSION_V5 {
+        bail!("this is an encrypted archive (v5); pass --password-env or --password-file");
+    }
+
+    let input_file = File::open(input)
+        .with_context(|| format!("opening compressed input {}", input.display()))?;
+    let input_bytes = input_file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", input.display()))?
+        .len();
+    let reader = BufReader::new(input_file);
+
+    ensure_parent_dir(output)?;
+    let out_file =
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?;
+    let writer = BufWriter::new(out_file);
+
+    let output_bytes = decompress_reader_dict(reader, writer, dictionary, progress)?;
+
+    Ok(IoStats {
+        input_bytes,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Decrypt a v5 archive and write the original payload.
+pub fn decompress_file_encrypted(
+    input: &Path,
+    output: &Path,
+    password: &[u8],
+    skip_existing: bool,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    if skip_existing && output.exists() {
+        let input_bytes = fs::metadata(input)
+            .with_context(|| format!("reading metadata for {}", input.display()))?
+            .len();
+        let output_bytes = fs::metadata(output)
+            .with_context(|| format!("reading metadata for {}", output.display()))?
+            .len();
+        return Ok(IoStats {
+            input_bytes,
+            output_bytes,
+            output_path: output.to_path_buf(),
+        });
+    }
+    let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    let input_bytes = data.len() as u64;
+    ensure_parent_dir(output)?;
+    let writer = BufWriter::new(
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?,
+    );
+    let output_bytes = decompress_bytes_encrypted(&data, writer, password, dictionary, progress)?;
+    Ok(IoStats {
+        input_bytes,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Decompress a `Read` into a path.
+pub fn decompress_to_path(
+    reader: impl Read,
+    output: &Path,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    decompress_to_path_dict(reader, output, None, progress)
+}
+
+/// Decompress a `Read` into a path, optionally with a trained zstd dictionary.
+pub fn decompress_to_path_dict(
+    reader: impl Read,
+    output: &Path,
+    dictionary: Option<&[u8]>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<IoStats> {
+    ensure_parent_dir(output)?;
+    let writer = BufWriter::new(
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?,
+    );
+    let output_bytes = decompress_reader_dict(reader, writer, dictionary, progress)?;
+    Ok(IoStats {
+        input_bytes: 0,
+        output_bytes,
+        output_path: output.to_path_buf(),
+    })
+}
+
+/// Parse single-file archive metadata without fully decompressing.
+pub fn inspect_file(path: &Path) -> Result<ArchiveInfo> {
+    let version = peek_version(path)?;
+    if crate::format::is_pack_version(version) {
+        bail!(
+            "{} is a multi-file pack archive (v{version}); use `rzc list` or `rzc info`",
+            path.display()
+        );
+    }
+    if version == VERSION_V5 {
+        let (header, compressed_size) = inspect_encrypted(path)?;
+        return Ok(ArchiveInfo {
+            header: Header {
+                version: VERSION_V5,
+                level: 0,
+                original_len: header.inner_len,
+                checksum: None,
+            },
+            compressed_size,
+            path: path.to_path_buf(),
+            kind: "encrypted",
+            encryption: Some(header.info()),
+        });
+    }
+
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let compressed_size = file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .len();
+    let mut reader = BufReader::new(file);
+    let header = read_header(&mut reader)?;
+    Ok(ArchiveInfo {
+        header,
+        compressed_size,
+        path: path.to_path_buf(),
+        kind: "single",
+        encryption: None,
+    })
+}
+
+/// Compress every regular file under `dir` into a sibling `.rzst` next to it.
+/// Skips files that already end with `.rzst`.
+pub fn compress_dir_recursive(
+    dir: &Path,
+    level: i32,
+    threads: u32,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<Vec<IoStats>> {
+    compress_dir_recursive_ex(dir, level, threads, &[], false, progress)
+}
+
+/// Recursive compress with exclude globs and optional dry-run.
+///
+/// When `dry_run` is true, no files are written; returned `IoStats.output_bytes`
+/// is the estimated compressed size and `output_path` is the would-be path.
+pub fn compress_dir_recursive_ex(
+    dir: &Path,
+    level: i32,
+    threads: u32,
+    excludes: &[String],
+    dry_run: bool,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<Vec<IoStats>> {
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+
+    let exclude_set = build_exclude_set(excludes)?;
+
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(dir).follow_links(false) {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rzst"))
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".rzst"))
+        {
+            continue;
+        }
+
+        let rel = path
+            .strip_prefix(dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if is_excluded(&rel, &exclude_set) {
+            continue;
+        }
+
+        targets.push((path.to_path_buf(), append_suffix(path, ".rzst")));
+    }
+
+    let total = targets.len() as u64;
+    if let Some(cb) = progress {
+        cb(0, total);
+    }
+    let mut results: Vec<IoStats> = targets
+        .par_iter()
+        .map(|(path, output)| -> Result<IoStats> {
+            if dry_run {
+                let dry = compress_file_dry_run(path, level, threads)?;
+                Ok(IoStats {
+                    input_bytes: dry.input_bytes,
+                    output_bytes: dry.estimated_compressed_bytes,
+                    output_path: output.clone(),
+                })
+            } else {
+                compress_file(path, output, level, 1, None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(cb) = progress {
+        cb(total, total);
+    }
+
+    results.sort_by(|a, b| a.output_path.cmp(&b.output_path));
+    Ok(results)
+}
+
+/// Decompress every `.rzst` file under `dir` to the default output path.
+pub fn decompress_dir_recursive(
+    dir: &Path,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<Vec<IoStats>> {
+    decompress_dir_recursive_ex(dir, false, progress)
+}
+
+/// Recursive decompress with skip-existing option.
+pub fn decompress_dir_recursive_ex(
+    dir: &Path,
+    skip_existing: bool,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<Vec<IoStats>> {
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+
+    let mut results = Vec::new();
+    for entry in WalkDir::new(dir).follow_links(false) {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let is_rzst = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".rzst"));
+        if !is_rzst {
+            continue;
+        }
+        match peek_version(path) {
+            Ok(v) if crate::format::is_pack_version(v) || v == VERSION_V5 => continue,
+            _ => {}
+        }
+        let output = default_decompressed_path(path);
+        let stats = decompress_file_opts(path, &output, skip_existing, progress)?;
+        results.push(stats);
+    }
+    Ok(results)
+}
+
+/// Decrypt v5 bytes if needed (used by CLI stdin paths).
+pub fn decrypt_if_needed(data: Vec<u8>, password: Option<&[u8]>) -> Result<Vec<u8>> {
+    maybe_decrypt_container(data, password)
+}

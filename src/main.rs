@@ -1,6 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, BufReader, IsTerminal, Read, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -10,32 +11,55 @@ use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use indicatif::{ProgressBar, ProgressStyle};
+use rust_file_compressor::dict::{train_dictionary, DEFAULT_MAX_DICT_SIZE};
 use rust_file_compressor::{
-    append_suffix, archive_tree, bytes_per_second, cat_member, check_seal, compress_bytes,
-    compress_dir_recursive_ex, compress_file_dry_run, compress_file_opts, compress_to_path,
-    decompress_dir_recursive_ex, decompress_file_opts, decompress_reader, decompress_to_path,
-    default_decompressed_path, diff_archives, display_bytes, doctor, grep_archive,
-    inspect_file, is_stdio_path, list_archive, pack_directory_opts, ratio_percent, repack_archive,
-    resolve_threads, seal_archive, unpack_archive_opts, verify_file, ArchiveInfo, DiffResult,
-    DiffStatus, IoStats, ListResult, PackInfo, PackOpts, Preset, UnpackOpts, DEFAULT_GREP_MAX_SIZE,
-    DEFAULT_LEVEL,
+    append_suffix, archive_tree, bytes_per_second, cat_member, check_seal, choose_adaptive_level,
+    compress_bytes_dict, compress_bytes_encrypted, compress_dir_recursive_ex,
+    compress_file_dry_run, compress_file_encrypted, compress_file_opts_dict, compress_to_path,
+    decompress_bytes_encrypted, decompress_dir_recursive_ex, decompress_file_encrypted,
+    decompress_file_opts_dict, decompress_reader_dict, decompress_to_path_dict,
+    default_decompressed_path, diff_archives, display_bytes, doctor, emit_json_progress,
+    grep_archive, inspect_file, is_stdio_path, list_archive, load_password, merge_archives,
+    pack_directory_opts, peek_version, ratio_percent, repack_archive, resolve_threads,
+    seal_archive_with, serve_archive, unpack_archive_opts, update_archive, verify_file_dict,
+    verify_file_encrypted, ArchiveInfo, DiffResult, DiffStatus, EncryptParams, IoStats, ListResult,
+    PackInfo, PackOpts, Preset, UnpackOpts, UpdateOpts, DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL,
+    VERSION_V5,
 };
 use serde::Serialize;
+use walkdir::WalkDir;
 
 #[derive(Parser)]
 #[command(
     name = "rzc",
     author,
     version,
-    about = "Fast Rust file compression with pack archives, integrity checks, and zip benchmarks"
+    about = "Fast Rust file compression with pack archives, authenticated encryption, and zip benchmarks"
 )]
 struct Cli {
     /// Less chatty output (suppress progress bars and non-essential messages).
     #[arg(short = 'q', long, global = true)]
     quiet: bool,
 
+    /// Progress output: `json` writes JSON lines to stderr.
+    #[arg(long, global = true, value_enum, value_name = "FORMAT")]
+    progress: Option<ProgressArg>,
+
+    /// Read the encryption password from this environment variable (never from argv).
+    #[arg(long = "password-env", global = true, value_name = "VAR")]
+    password_env: Option<String>,
+
+    /// Read the encryption password from a file (first line).
+    #[arg(long = "password-file", global = true, value_name = "FILE")]
+    password_file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProgressArg {
+    Json,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -43,6 +67,7 @@ enum PresetArg {
     Fast,
     Balanced,
     Max,
+    Adaptive,
 }
 
 impl From<PresetArg> for Preset {
@@ -51,8 +76,15 @@ impl From<PresetArg> for Preset {
             PresetArg::Fast => Preset::Fast,
             PresetArg::Balanced => Preset::Balanced,
             PresetArg::Max => Preset::Max,
+            PresetArg::Adaptive => Preset::Adaptive,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum LevelSpec {
+    Fixed(i32),
+    Adaptive,
 }
 
 #[derive(Subcommand)]
@@ -70,7 +102,7 @@ enum Commands {
         #[arg(short, long, value_parser = clap::value_parser!(i32).range(1..=22))]
         level: Option<i32>,
 
-        /// Compression preset: fast=3, balanced=12, max=19.
+        /// Compression preset: fast=3, balanced=12, max=19, adaptive=sample.
         #[arg(long, value_enum)]
         preset: Option<PresetArg>,
 
@@ -93,6 +125,10 @@ enum Commands {
         /// Overwrite existing output files.
         #[arg(long)]
         force: bool,
+
+        /// Path to a trained zstd dictionary (see `rzc dict train`).
+        #[arg(long, value_name = "FILE")]
+        dictionary: Option<PathBuf>,
     },
 
     /// Decompress a .rzst file (or directory with --recursive).
@@ -115,9 +151,19 @@ enum Commands {
         /// Overwrite existing output files (default behaviour when not skipping).
         #[arg(long)]
         force: bool,
+
+        /// Path to the trained zstd dictionary the input was compressed with.
+        #[arg(long, value_name = "FILE")]
+        dictionary: Option<PathBuf>,
     },
 
-    /// Pack a directory into a multi-file v3 archive.
+    /// Train and manage zstd dictionaries.
+    Dict {
+        #[command(subcommand)]
+        command: DictCommands,
+    },
+
+    /// Pack a directory into a multi-file v3 archive (v4 with --streaming).
     Pack {
         /// Directory to pack.
         input: PathBuf,
@@ -130,7 +176,7 @@ enum Commands {
         #[arg(short, long, value_parser = clap::value_parser!(i32).range(1..=22))]
         level: Option<i32>,
 
-        /// Compression preset: fast=3, balanced=12, max=19.
+        /// Compression preset: fast=3, balanced=12, max=19, adaptive=sample.
         #[arg(long, value_enum)]
         preset: Option<PresetArg>,
 
@@ -146,6 +192,10 @@ enum Commands {
         #[arg(long = "newer-than", value_name = "DAYS")]
         newer_than: Option<u64>,
 
+        /// Write a v4 streaming pack instead of v3.
+        #[arg(long)]
+        streaming: bool,
+
         /// Overwrite existing output archive.
         #[arg(long)]
         force: bool,
@@ -155,9 +205,9 @@ enum Commands {
         json: bool,
     },
 
-    /// Unpack a multi-file v3 archive into a directory.
+    /// Unpack a multi-file v3/v4 archive into a directory.
     Unpack {
-        /// Pack archive (.rzst v3).
+        /// Pack archive (.rzst v3 or v4).
         input: PathBuf,
 
         /// Output directory (default: strip .rzst or <input>.unpacked).
@@ -185,12 +235,78 @@ enum Commands {
         json: bool,
     },
 
+    /// Add, replace, or delete members in a pack archive.
+    Update {
+        /// Pack archive to rewrite in place.
+        archive: PathBuf,
+
+        /// File to add or replace (repeatable). Pair with --name in the same order.
+        #[arg(long = "add", value_name = "FILE")]
+        add: Vec<PathBuf>,
+
+        /// Archive path for the corresponding --add (repeatable).
+        #[arg(long = "name", value_name = "PATH")]
+        names: Vec<String>,
+
+        /// Member path to delete (repeatable).
+        #[arg(long = "delete", value_name = "PATH")]
+        delete: Vec<String>,
+
+        /// Overwrite the archive in place (temp + rename).
+        #[arg(long)]
+        force: bool,
+
+        /// Rewrite the result as a v4 streaming pack.
+        #[arg(long)]
+        streaming: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Merge pack archives; later inputs win on path collision.
+    Merge {
+        /// Input pack archives (at least two).
+        archives: Vec<PathBuf>,
+
+        /// Output archive path.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Write a v4 streaming pack (default: v3).
+        #[arg(long)]
+        streaming: bool,
+
+        /// Overwrite existing output archive.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Serve a pack archive over HTTP on localhost.
+    Serve {
+        /// Pack archive (.rzst v3 or v4).
+        archive: PathBuf,
+
+        /// TCP port (0 = ephemeral).
+        #[arg(long, default_value_t = 8733)]
+        port: u16,
+
+        /// Bind address (default loopback).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
+
     /// Write one archive member (or a single-file archive) to stdout.
     Cat {
         /// .rzst archive.
         archive: PathBuf,
 
-        /// Member path inside a v3 pack (optional for single-file archives).
+        /// Member path inside a pack (optional for single-file archives).
         member: Option<String>,
     },
 
@@ -235,6 +351,10 @@ enum Commands {
     Verify {
         /// .rzst file to verify.
         input: PathBuf,
+
+        /// Path to the trained zstd dictionary the input was compressed with.
+        #[arg(long, value_name = "FILE")]
+        dictionary: Option<PathBuf>,
     },
 
     /// Run self-tests (zstd + container roundtrips in memory / temp).
@@ -250,9 +370,9 @@ enum Commands {
         shell: Shell,
     },
 
-    /// Print pack member paths as a directory tree (v3 packs).
+    /// Print pack member paths as a directory tree (v3/v4 packs).
     Tree {
-        /// Pack archive (.rzst v3).
+        /// Pack archive (.rzst v3 or v4).
         archive: PathBuf,
     },
 
@@ -273,17 +393,21 @@ enum Commands {
         json: bool,
     },
 
-    /// Write a SHA-256 integrity sidecar (`file.rzst.sha256`).
+    /// Write a SHA-256 (or BLAKE3) integrity sidecar.
     Seal {
         /// .rzst file to seal.
         archive: PathBuf,
+
+        /// Write `<archive>.blake3` instead of `<archive>.sha256`.
+        #[arg(long)]
+        blake3: bool,
 
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
 
-    /// Verify an archive against its `.sha256` seal sidecar.
+    /// Verify an archive against its `.sha256` or `.blake3` seal sidecar.
     Check {
         /// .rzst file to check.
         archive: PathBuf,
@@ -295,7 +419,7 @@ enum Commands {
 
     /// Rewrite a pack archive, dropping members that match exclude globs.
     Repack {
-        /// Input pack archive (.rzst v3).
+        /// Input pack archive (.rzst v3 or v4).
         input: PathBuf,
 
         /// Output pack path.
@@ -338,6 +462,23 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum DictCommands {
+    /// Train a dictionary from sample files (or directories of files).
+    Train {
+        /// Sample files and/or directories (at least 8 regular files).
+        inputs: Vec<PathBuf>,
+
+        /// Output dictionary path.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Maximum dictionary size in bytes.
+        #[arg(long, default_value_t = DEFAULT_MAX_DICT_SIZE)]
+        max_size: usize,
+    },
+}
+
 #[derive(Debug)]
 struct TimedStats {
     output_bytes: u64,
@@ -359,9 +500,29 @@ struct BenchJson {
     summary: String,
 }
 
+/// Restore the default `SIGPIPE` disposition.
+///
+/// The Rust runtime sets `SIGPIPE` to `SIG_IGN`, so writing to a closed pipe
+/// (e.g. `rzc completions bash | head`, or any output piped into a consumer
+/// that exits early) surfaces as an `EPIPE` error that deep library code —
+/// clap_complete's generator, say — turns into a panic. Resetting to
+/// `SIG_DFL` makes the process terminate quietly on `SIGPIPE`, which is how
+/// every well-behaved Unix CLI handles a broken pipe.
+fn reset_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: `signal` with `SIG_DFL` is async-signal-safe and this runs once,
+    // before any threads are spawned.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> Result<()> {
+    reset_sigpipe();
     let cli = Cli::parse();
     let quiet = cli.quiet;
+    let json_progress = matches!(cli.progress, Some(ProgressArg::Json));
+    let password = optional_password(cli.password_env.as_deref(), cli.password_file.as_deref())?;
 
     match cli.command {
         Commands::Compress {
@@ -374,19 +535,24 @@ fn main() -> Result<()> {
             dry_run,
             excludes,
             force,
+            dictionary,
         } => {
-            let level = resolve_level(level, preset);
+            let spec = resolve_level(level, preset);
             let threads = resolve_threads(threads);
+            let dict = load_dictionary(dictionary.as_deref())?;
             run_compress(
                 &input,
                 output.as_deref(),
-                level,
+                spec,
                 threads,
                 recursive,
                 dry_run,
                 &excludes,
+                dict.as_deref(),
                 force,
                 quiet,
+                json_progress,
+                password.as_deref(),
             )?;
         }
         Commands::Decompress {
@@ -395,14 +561,19 @@ fn main() -> Result<()> {
             recursive,
             skip_existing,
             force,
+            dictionary,
         } => {
+            let dict = load_dictionary(dictionary.as_deref())?;
             run_decompress(
                 &input,
                 output.as_deref(),
                 recursive,
                 skip_existing,
                 force,
+                dict.as_deref(),
                 quiet,
+                json_progress,
+                password.as_deref(),
             )?;
         }
         Commands::Pack {
@@ -413,21 +584,24 @@ fn main() -> Result<()> {
             threads,
             excludes,
             newer_than,
+            streaming,
             force,
             json,
         } => {
-            let level = resolve_level(level, preset);
+            let spec = resolve_level(level, preset);
             let threads = resolve_threads(threads);
             run_pack(
                 &input,
                 output.as_deref(),
-                level,
+                spec,
                 threads,
                 &excludes,
                 newer_than,
+                streaming,
                 force,
                 json,
                 quiet,
+                json_progress,
             )?;
         }
         Commands::Unpack {
@@ -439,19 +613,55 @@ fn main() -> Result<()> {
             force,
             json,
         } => {
-            run_unpack(
-                &input,
-                output.as_deref(),
+            let opts = UnpackOpts {
                 skip_existing,
-                only.as_deref(),
+                only,
                 strip_components,
                 force,
-                json,
-                quiet,
+                restore_metadata: true,
+            };
+            run_unpack(&input, output.as_deref(), &opts, json, quiet)?;
+        }
+        Commands::Update {
+            archive,
+            add,
+            names,
+            delete,
+            force,
+            streaming,
+            json,
+        } => {
+            run_update(
+                &archive, &add, &names, &delete, force, streaming, json, quiet,
             )?;
         }
+        Commands::Merge {
+            archives,
+            output,
+            streaming,
+            force,
+            json,
+        } => {
+            run_merge(&archives, &output, streaming, force, json, quiet)?;
+        }
+        Commands::Serve {
+            archive,
+            port,
+            host,
+        } => {
+            run_serve(&archive, &host, port)?;
+        }
+        Commands::Dict { command } => match command {
+            DictCommands::Train {
+                inputs,
+                output,
+                max_size,
+            } => {
+                run_dict_train(&inputs, &output, max_size, quiet)?;
+            }
+        },
         Commands::Cat { archive, member } => {
-            run_cat(&archive, member.as_deref(), quiet)?;
+            run_cat(&archive, member.as_deref(), quiet, password.as_deref())?;
         }
         Commands::Diff {
             archive_a,
@@ -467,8 +677,15 @@ fn main() -> Result<()> {
         Commands::Info { input, json } => {
             run_info(&input, json)?;
         }
-        Commands::Verify { input } => {
-            run_verify(&input, quiet)?;
+        Commands::Verify { input, dictionary } => {
+            let dict = load_dictionary(dictionary.as_deref())?;
+            run_verify(
+                &input,
+                dict.as_deref(),
+                quiet,
+                json_progress,
+                password.as_deref(),
+            )?;
         }
         Commands::Doctor { json } => {
             run_doctor(json)?;
@@ -487,8 +704,12 @@ fn main() -> Result<()> {
         } => {
             run_grep(&pattern, &archive, max_size, json)?;
         }
-        Commands::Seal { archive, json } => {
-            run_seal(&archive, json, quiet)?;
+        Commands::Seal {
+            archive,
+            blake3,
+            json,
+        } => {
+            run_seal(&archive, blake3, json, quiet)?;
         }
         Commands::Check { archive, json } => {
             run_check(&archive, json, quiet)?;
@@ -521,13 +742,54 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn resolve_level(level: Option<i32>, preset: Option<PresetArg>) -> i32 {
+fn optional_password(
+    password_env: Option<&str>,
+    password_file: Option<&Path>,
+) -> Result<Option<Vec<u8>>> {
+    if password_env.is_none() && password_file.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(load_password(password_env, password_file)?))
+}
+
+fn resolve_level(level: Option<i32>, preset: Option<PresetArg>) -> LevelSpec {
     if let Some(l) = level {
-        l
+        LevelSpec::Fixed(l)
     } else if let Some(p) = preset {
-        Preset::from(p).level()
+        if matches!(p, PresetArg::Adaptive) {
+            LevelSpec::Adaptive
+        } else {
+            LevelSpec::Fixed(Preset::from(p).level())
+        }
     } else {
-        DEFAULT_LEVEL
+        LevelSpec::Fixed(DEFAULT_LEVEL)
+    }
+}
+
+fn sample_dir_prefix(dir: &Path, n: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    for entry in WalkDir::new(dir).follow_links(false).sort_by_file_name() {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let mut file = File::open(entry.path())
+            .with_context(|| format!("sampling {}", entry.path().display()))?;
+        let mut chunk = vec![0_u8; n - buf.len()];
+        let read = file.read(&mut chunk)?;
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() >= n {
+            buf.truncate(n);
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+fn resolve_level_from_bytes(spec: LevelSpec, sample: &[u8]) -> Result<i32> {
+    match spec {
+        LevelSpec::Fixed(l) => Ok(l),
+        LevelSpec::Adaptive => choose_adaptive_level(sample),
     }
 }
 
@@ -535,15 +797,23 @@ fn resolve_level(level: Option<i32>, preset: Option<PresetArg>) -> i32 {
 fn run_compress(
     input: &Path,
     output: Option<&Path>,
-    level: i32,
+    spec: LevelSpec,
     threads: u32,
     recursive: bool,
     dry_run: bool,
     excludes: &[String],
+    dictionary: Option<&[u8]>,
     force: bool,
     quiet: bool,
+    json_progress: bool,
+    password: Option<&[u8]>,
 ) -> Result<()> {
-    let _ = quiet;
+    if dictionary.is_some() && (recursive || dry_run) {
+        bail!("--dictionary is not supported with --recursive or --dry-run");
+    }
+    if password.is_some() && (recursive || dry_run) {
+        bail!("--password-env/--password-file is not supported with --recursive or --dry-run");
+    }
     if recursive {
         if is_stdio_path(input) {
             bail!("--recursive cannot be used with stdin (-)");
@@ -557,6 +827,12 @@ fn run_compress(
         if output.is_some() {
             bail!("--output is not supported with --recursive (writes sibling .rzst files)");
         }
+        let sample = if matches!(spec, LevelSpec::Adaptive) {
+            sample_dir_prefix(input, rust_file_compressor::ADAPTIVE_SAMPLE_SIZE)?
+        } else {
+            Vec::new()
+        };
+        let level = resolve_level_from_bytes(spec, &sample)?;
         let results = compress_dir_recursive_ex(input, level, threads, excludes, dry_run, None)?;
         if results.is_empty() {
             println!("No files compressed under {}", input.display());
@@ -583,8 +859,9 @@ fn run_compress(
                 .lock()
                 .read_to_end(&mut data)
                 .context("reading stdin")?;
+            let level = resolve_level_from_bytes(spec, &data)?;
             let mut sink = rust_file_compressor::CountingSink::default();
-            compress_bytes(&data, &mut sink, level, threads, None)?;
+            compress_bytes_dict(&data, &mut sink, level, threads, None, None)?;
             println!("Dry-run (stdin)");
             println!(
                 "Input:  {} ({})",
@@ -602,6 +879,8 @@ fn run_compress(
             );
             return Ok(());
         }
+        let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+        let level = resolve_level_from_bytes(spec, &data)?;
         let dry = compress_file_dry_run(input, level, threads)?;
         println!("Dry-run: {}", dry.input_path.display());
         println!(
@@ -622,14 +901,14 @@ fn run_compress(
     let in_is_stdio = is_stdio_path(input);
 
     if in_is_stdio && output.is_none() {
-        compress_stdio_to_stdio(level, threads)?;
+        compress_stdio_to_stdio(spec, threads, password)?;
         return Ok(());
     }
 
     if in_is_stdio {
         let output = output.expect("checked above");
         if is_stdio_path(output) {
-            compress_stdio_to_stdio(level, threads)?;
+            compress_stdio_to_stdio(spec, threads, password)?;
         } else {
             if output.exists() && !force {
                 bail!(
@@ -637,17 +916,61 @@ fn run_compress(
                     output.display()
                 );
             }
-            let stats = compress_to_path(io::stdin().lock(), output, level, threads, None)?;
-            print_compress_stats(&stats, Duration::ZERO, false);
+            let mut data = Vec::new();
+            io::stdin()
+                .lock()
+                .read_to_end(&mut data)
+                .context("reading stdin")?;
+            let level = resolve_level_from_bytes(spec, &data)?;
+            if let Some(password) = password {
+                let writer = io::BufWriter::new(
+                    File::create(output)
+                        .with_context(|| format!("creating {}", output.display()))?,
+                );
+                compress_bytes_encrypted(
+                    &data,
+                    writer,
+                    level,
+                    threads,
+                    None,
+                    password,
+                    &EncryptParams::default(),
+                    None,
+                )?;
+                let stats = IoStats {
+                    input_bytes: data.len() as u64,
+                    output_bytes: fs::metadata(output)?.len(),
+                    output_path: output.to_path_buf(),
+                };
+                print_compress_stats(&stats, Duration::ZERO, false);
+            } else {
+                let stats = compress_to_path(data.as_slice(), output, level, threads, None)?;
+                print_compress_stats(&stats, Duration::ZERO, false);
+            }
         }
         return Ok(());
     }
 
+    let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    let level = resolve_level_from_bytes(spec, &data)?;
+
     if out_is_stdio {
-        let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
         let start = Instant::now();
         let mut stdout = io::stdout().lock();
-        compress_bytes(&data, &mut stdout, level, threads, None)?;
+        if let Some(password) = password {
+            compress_bytes_encrypted(
+                &data,
+                &mut stdout,
+                level,
+                threads,
+                dictionary,
+                password,
+                &EncryptParams::default(),
+                None,
+            )?;
+        } else {
+            compress_bytes_dict(&data, &mut stdout, level, threads, dictionary, None)?;
+        }
         stdout.flush()?;
         eprintln!(
             "Compressed {} -> stdout in {:.3}s",
@@ -661,30 +984,97 @@ fn run_compress(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| append_suffix(input, ".rzst"));
 
-    let total = fs::metadata(input)
-        .with_context(|| format!("reading metadata for {}", input.display()))?
-        .len();
-    let pb = make_progress_bar(total, "compressing");
-    let progress = pb.as_ref().map(|bar| {
-        let bar = bar.clone();
-        move |done: u64, total_hint: u64| {
-            if total_hint > 0 {
-                bar.set_length(total_hint);
-            }
-            bar.set_position(done);
-        }
-    });
+    let total = data.len() as u64;
+    let pb = make_progress_bar(total, "compressing", quiet, json_progress);
+    let progress = make_progress_fn(json_progress, pb.as_ref());
     let progress_ref = progress
         .as_ref()
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
 
     let start = Instant::now();
-    let stats = compress_file_opts(input, &output_path, level, threads, force, progress_ref)?;
+    let stats = if let Some(password) = password {
+        compress_file_encrypted(
+            input,
+            &output_path,
+            level,
+            threads,
+            force,
+            dictionary,
+            password,
+            &EncryptParams::default(),
+            progress_ref,
+        )?
+    } else {
+        compress_file_opts_dict(
+            input,
+            &output_path,
+            level,
+            threads,
+            force,
+            dictionary,
+            progress_ref,
+        )?
+    };
     let elapsed = start.elapsed();
     if let Some(bar) = pb {
         bar.finish_and_clear();
     }
     print_compress_stats(&stats, elapsed, true);
+    Ok(())
+}
+
+fn make_progress_fn(
+    json_progress: bool,
+    bar: Option<&ProgressBar>,
+) -> Option<Box<dyn Fn(u64, u64)>> {
+    if json_progress {
+        Some(Box::new(emit_json_progress))
+    } else if let Some(bar) = bar {
+        let bar = bar.clone();
+        Some(Box::new(move |done: u64, total_hint: u64| {
+            if total_hint > 0 {
+                bar.set_length(total_hint);
+            }
+            bar.set_position(done);
+        }))
+    } else {
+        None
+    }
+}
+
+/// Read a trained dictionary from disk, if one was requested.
+fn load_dictionary(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    match path {
+        None => Ok(None),
+        Some(path) => {
+            let bytes =
+                fs::read(path).with_context(|| format!("reading dictionary {}", path.display()))?;
+            if bytes.is_empty() {
+                bail!("dictionary {} is empty", path.display());
+            }
+            Ok(Some(bytes))
+        }
+    }
+}
+
+/// Train a zstd dictionary from a corpus of sample files.
+fn run_dict_train(inputs: &[PathBuf], output: &Path, max_size: usize, quiet: bool) -> Result<()> {
+    if inputs.is_empty() {
+        bail!("dictionary training needs at least one sample file or directory");
+    }
+    let start = Instant::now();
+    let dictionary = train_dictionary(inputs, max_size)?;
+    fs::write(output, &dictionary)
+        .with_context(|| format!("writing dictionary {}", output.display()))?;
+    if !quiet {
+        println!(
+            "Trained {} dictionary in {:.3}s",
+            display_bytes(dictionary.len() as u64),
+            start.elapsed().as_secs_f64()
+        );
+        println!("Output: {}", output.display());
+        println!("Keep this file: dictionary-compressed data cannot be restored without it.");
+    }
     Ok(())
 }
 
@@ -719,14 +1109,28 @@ fn print_ratio_table(results: &[IoStats]) {
     );
 }
 
-fn compress_stdio_to_stdio(level: i32, threads: u32) -> Result<()> {
+fn compress_stdio_to_stdio(spec: LevelSpec, threads: u32, password: Option<&[u8]>) -> Result<()> {
     let mut data = Vec::new();
     io::stdin()
         .lock()
         .read_to_end(&mut data)
         .context("reading stdin")?;
+    let level = resolve_level_from_bytes(spec, &data)?;
     let mut stdout = io::stdout().lock();
-    compress_bytes(&data, &mut stdout, level, threads, None)?;
+    if let Some(password) = password {
+        compress_bytes_encrypted(
+            &data,
+            &mut stdout,
+            level,
+            threads,
+            None,
+            password,
+            &EncryptParams::default(),
+            None,
+        )?;
+    } else {
+        compress_bytes_dict(&data, &mut stdout, level, threads, None, None)?;
+    }
     stdout.flush()?;
     eprintln!(
         "Compressed {} from stdin -> stdout",
@@ -735,15 +1139,25 @@ fn compress_stdio_to_stdio(level: i32, threads: u32) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_decompress(
     input: &Path,
     output: Option<&Path>,
     recursive: bool,
     skip_existing: bool,
     force: bool,
+    dictionary: Option<&[u8]>,
     quiet: bool,
+    json_progress: bool,
+    password: Option<&[u8]>,
 ) -> Result<()> {
-    let _ = (force, quiet); // decompress overwrites unless --skip-existing
+    let _ = force;
+    if recursive && dictionary.is_some() {
+        bail!("--dictionary is not supported with --recursive");
+    }
+    if recursive && password.is_some() {
+        bail!("--password-env/--password-file is not supported with --recursive");
+    }
     if recursive {
         if is_stdio_path(input) {
             bail!("--recursive cannot be used with stdin (-)");
@@ -785,14 +1199,59 @@ fn run_decompress(
         if skip_existing {
             bail!("--skip-existing is not supported with stdin");
         }
-        let mut reader = BufReader::new(io::stdin().lock());
+        let mut data = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut data)
+            .context("reading stdin")?;
+        if data.len() >= 5 && data[4] == VERSION_V5 {
+            let password = password.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "this is an encrypted archive (v5); pass --password-env or --password-file"
+                )
+            })?;
+            if let Some(path) = output.filter(|p| !is_stdio_path(p)) {
+                let start = Instant::now();
+                let writer = io::BufWriter::new(
+                    File::create(path).with_context(|| format!("creating {}", path.display()))?,
+                );
+                let written =
+                    decompress_bytes_encrypted(&data, writer, password, dictionary, None)?;
+                print_decompress_stats(
+                    &IoStats {
+                        input_bytes: data.len() as u64,
+                        output_bytes: written,
+                        output_path: path.to_path_buf(),
+                    },
+                    start.elapsed(),
+                    true,
+                );
+            } else {
+                let start = Instant::now();
+                let written = decompress_bytes_encrypted(
+                    &data,
+                    io::stdout().lock(),
+                    password,
+                    dictionary,
+                    None,
+                )?;
+                eprintln!(
+                    "Decompressed stdin -> stdout ({} in {:.3}s)",
+                    display_bytes(written),
+                    start.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(());
+        }
+        let mut reader = data.as_slice();
         if let Some(path) = output.filter(|p| !is_stdio_path(p)) {
             let start = Instant::now();
-            let stats = decompress_to_path(reader, path, None)?;
+            let stats = decompress_to_path_dict(&mut reader, path, dictionary, None)?;
             print_decompress_stats(&stats, start.elapsed(), true);
         } else {
             let start = Instant::now();
-            let written = decompress_reader(&mut reader, io::stdout().lock(), None)?;
+            let written =
+                decompress_reader_dict(&mut reader, io::stdout().lock(), dictionary, None)?;
             eprintln!(
                 "Decompressed stdin -> stdout ({} in {:.3}s)",
                 display_bytes(written),
@@ -806,9 +1265,19 @@ fn run_decompress(
         if skip_existing {
             bail!("--skip-existing is not supported with stdout");
         }
-        let file = File::open(input).with_context(|| format!("opening {}", input.display()))?;
         let start = Instant::now();
-        let written = decompress_reader(BufReader::new(file), io::stdout().lock(), None)?;
+        let written = if peek_version(input)? == VERSION_V5 {
+            let password = password.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "this is an encrypted archive (v5); pass --password-env or --password-file"
+                )
+            })?;
+            let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+            decompress_bytes_encrypted(&data, io::stdout().lock(), password, dictionary, None)?
+        } else {
+            let file = File::open(input).with_context(|| format!("opening {}", input.display()))?;
+            decompress_reader_dict(BufReader::new(file), io::stdout().lock(), dictionary, None)?
+        };
         eprintln!(
             "Decompressed {} -> stdout ({} in {:.3}s)",
             input.display(),
@@ -827,24 +1296,33 @@ fn run_decompress(
         return Ok(());
     }
 
+    let encrypted = peek_version(input).ok() == Some(VERSION_V5);
     let info = inspect_file(input).ok();
     let total = info.as_ref().map(|i| i.header.original_len).unwrap_or(0);
-    let pb = make_progress_bar(total, "decompressing");
-    let progress = pb.as_ref().map(|bar| {
-        let bar = bar.clone();
-        move |done: u64, total_hint: u64| {
-            if total_hint > 0 {
-                bar.set_length(total_hint);
-            }
-            bar.set_position(done);
-        }
-    });
+    let pb = make_progress_bar(total, "decompressing", quiet, json_progress);
+    let progress = make_progress_fn(json_progress, pb.as_ref());
     let progress_ref = progress
         .as_ref()
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
 
     let start = Instant::now();
-    let stats = decompress_file_opts(input, &output_path, skip_existing, progress_ref)?;
+    let stats = if encrypted {
+        let password = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this is an encrypted archive (v5); pass --password-env or --password-file"
+            )
+        })?;
+        decompress_file_encrypted(
+            input,
+            &output_path,
+            password,
+            skip_existing,
+            dictionary,
+            progress_ref,
+        )?
+    } else {
+        decompress_file_opts_dict(input, &output_path, skip_existing, dictionary, progress_ref)?
+    };
     let elapsed = start.elapsed();
     if let Some(bar) = pb {
         bar.finish_and_clear();
@@ -857,15 +1335,16 @@ fn run_decompress(
 fn run_pack(
     input: &Path,
     output: Option<&Path>,
-    level: i32,
+    spec: LevelSpec,
     threads: u32,
     excludes: &[String],
     newer_than: Option<u64>,
+    streaming: bool,
     force: bool,
     json: bool,
     quiet: bool,
+    json_progress: bool,
 ) -> Result<()> {
-    let _ = quiet;
     if !input.is_dir() {
         bail!("pack requires a directory; got {}", input.display());
     }
@@ -882,30 +1361,26 @@ fn run_pack(
         name
     });
 
-    // Count files first for a solid multi-file progress bar.
-    let pb = if !json && io::stderr().is_terminal() {
+    let sample = if matches!(spec, LevelSpec::Adaptive) {
+        sample_dir_prefix(input, rust_file_compressor::ADAPTIVE_SAMPLE_SIZE)?
+    } else {
+        Vec::new()
+    };
+    let level = resolve_level_from_bytes(spec, &sample)?;
+
+    let pb = if !json && !quiet && !json_progress && io::stderr().is_terminal() {
         let bar = ProgressBar::new(0);
         bar.set_style(
-            ProgressStyle::with_template(
-                "{msg} [{bar:40.cyan/blue}] {pos}/{len} files ({eta})",
-            )
-            .unwrap_or_else(|_| ProgressStyle::default_bar())
-            .progress_chars("=>-"),
+            ProgressStyle::with_template("{msg} [{bar:40.cyan/blue}] {pos}/{len} files ({eta})")
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("=>-"),
         );
         bar.set_message("packing");
         Some(bar)
     } else {
         None
     };
-    let progress = pb.as_ref().map(|bar| {
-        let bar = bar.clone();
-        move |done: u64, total: u64| {
-            if total > 0 {
-                bar.set_length(total);
-            }
-            bar.set_position(done);
-        }
-    });
+    let progress = make_progress_fn(json_progress, pb.as_ref());
     let progress_ref = progress
         .as_ref()
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
@@ -914,6 +1389,7 @@ fn run_pack(
         excludes: excludes.to_vec(),
         newer_than_days: newer_than,
         force,
+        streaming,
     };
     let stats = pack_directory_opts(input, &output_path, level, threads, &opts, progress_ref)?;
     if let Some(bar) = pb {
@@ -941,10 +1417,7 @@ fn run_pack(
 fn run_unpack(
     input: &Path,
     output: Option<&Path>,
-    skip_existing: bool,
-    only: Option<&str>,
-    strip_components: u32,
-    force: bool,
+    opts: &UnpackOpts,
     json: bool,
     quiet: bool,
 ) -> Result<()> {
@@ -958,16 +1431,7 @@ fn run_unpack(
         }
     });
 
-    // Without --force, refuse to overwrite existing member files (use --skip-existing
-    // to leave them alone, or --force to replace). New files always write fine.
-    let opts = UnpackOpts {
-        skip_existing,
-        only: only.map(|s| s.to_string()),
-        strip_components,
-        force,
-    };
-
-    let stats = unpack_archive_opts(input, &output_dir, &opts)?;
+    let stats = unpack_archive_opts(input, &output_dir, opts)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
     } else {
@@ -985,11 +1449,117 @@ fn run_unpack(
     Ok(())
 }
 
-fn run_cat(archive: &Path, member: Option<&str>, quiet: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run_update(
+    archive: &Path,
+    add: &[PathBuf],
+    names: &[String],
+    delete: &[String],
+    force: bool,
+    streaming: bool,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    if add.is_empty() && delete.is_empty() {
+        bail!("update requires --add and/or --delete");
+    }
+    let names = if names.is_empty() {
+        add.iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("cannot derive archive name for {}", p.display())
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if names.len() == add.len() {
+        names.to_vec()
+    } else {
+        bail!(
+            "--name must be given once per --add (got {} names for {} adds)",
+            names.len(),
+            add.len()
+        );
+    };
+    let add_pairs = add.iter().cloned().zip(names).collect();
+    let opts = UpdateOpts {
+        add: add_pairs,
+        delete: delete.to_vec(),
+        force,
+        level: None,
+        threads: 1,
+        streaming: if streaming { Some(true) } else { None },
+    };
+    let stats = update_archive(archive, &opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else if !quiet {
+        println!(
+            "Updated {} (added {}, replaced {}, deleted {}, kept {})",
+            stats.output_path.display(),
+            stats.added,
+            stats.replaced,
+            stats.deleted,
+            stats.kept
+        );
+    }
+    Ok(())
+}
+
+fn run_merge(
+    archives: &[PathBuf],
+    output: &Path,
+    streaming: bool,
+    force: bool,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    if archives.len() < 2 {
+        bail!("merge requires at least two input archives");
+    }
+    let stats = merge_archives(archives, output, streaming, force)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else if !quiet {
+        println!(
+            "Merged {} archive(s) -> {} ({} members, {} collisions)",
+            archives.len(),
+            stats.output_path.display(),
+            stats.file_count,
+            stats.collisions
+        );
+    }
+    Ok(())
+}
+
+fn run_serve(archive: &Path, host: &str, port: u16) -> Result<()> {
+    let listener =
+        TcpListener::bind((host, port)).with_context(|| format!("binding {host}:{port}"))?;
+    let addr = listener.local_addr()?;
+    println!("Listening on http://{addr}/");
+    serve_archive(archive, listener)
+}
+
+fn run_cat(
+    archive: &Path,
+    member: Option<&str>,
+    quiet: bool,
+    password: Option<&[u8]>,
+) -> Result<()> {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    let written = cat_member(archive, member, &mut handle)?;
-    // Only log to stderr so stdout stays clean for piping.
+    let written = if peek_version(archive)? == VERSION_V5 {
+        let password = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this is an encrypted archive (v5); pass --password-env or --password-file"
+            )
+        })?;
+        let data = fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
+        decompress_bytes_encrypted(&data, &mut handle, password, None, None)?
+    } else {
+        cat_member(archive, member, &mut handle)?
+    };
     if !quiet && io::stderr().is_terminal() {
         eprintln!("Wrote {} to stdout", display_bytes(written));
     }
@@ -1017,24 +1587,26 @@ fn print_diff(result: &DiffResult) {
     );
     println!();
     if result.is_equal() {
-        println!(
-            "Archives are identical ({} member(s))",
-            result.identical
-        );
+        println!("Archives are identical ({} member(s))", result.identical);
         return;
     }
-    println!(
-        "{:<10} {:<40} detail",
-        "status", "path"
-    );
+    println!("{:<10} {:<40} detail", "status", "path");
     for e in &result.entries {
         match e.status {
             DiffStatus::Identical => continue,
             DiffStatus::OnlyInA => {
-                println!("{:<10} {:<40} only in A", "only_a", truncate_display(&e.path, 40));
+                println!(
+                    "{:<10} {:<40} only in A",
+                    "only_a",
+                    truncate_display(&e.path, 40)
+                );
             }
             DiffStatus::OnlyInB => {
-                println!("{:<10} {:<40} only in B", "only_b", truncate_display(&e.path, 40));
+                println!(
+                    "{:<10} {:<40} only in B",
+                    "only_b",
+                    truncate_display(&e.path, 40)
+                );
             }
             DiffStatus::Changed => {
                 println!(
@@ -1060,7 +1632,7 @@ fn run_list(input: &Path, json: bool) -> Result<()> {
     }
     match result {
         ListResult::Single(info) => {
-            println!("Kind:            single-file");
+            println!("Kind:            {}", info.kind);
             print_archive_info(&info);
         }
         ListResult::Pack(info) => {
@@ -1086,7 +1658,7 @@ fn run_info(input: &Path, json: bool) -> Result<()> {
 fn print_archive_info(info: &ArchiveInfo) {
     let header = &info.header;
     println!("File:            {}", info.path.display());
-    println!("Kind:            single-file");
+    println!("Kind:            {}", info.kind);
     println!("Magic:           RZC1");
     println!("Version:         {}", header.version);
     println!("Level:           {}", header.level);
@@ -1101,10 +1673,25 @@ fn print_archive_info(info: &ArchiveInfo) {
         display_bytes(info.compressed_size)
     );
     println!("Ratio:           {:.2}%", info.ratio_percent());
+    if let Some(enc) = &info.encryption {
+        println!("Encryption:      AES-256-GCM ({})", enc.kdf);
+        println!(
+            "Argon2id:        m={} KiB t={} p={}",
+            enc.m_cost, enc.t_cost, enc.p_cost
+        );
+        println!(
+            "Ciphertext:      {} ({})",
+            enc.ciphertext_len,
+            display_bytes(enc.ciphertext_len)
+        );
+    }
     match &header.checksum {
         Some(hash) => {
             println!("Checksum:        present (SHA-256)");
             println!("SHA-256:         {}", hex::encode(hash));
+        }
+        None if info.encryption.is_some() => {
+            println!("Checksum:        inner v2 (decrypt to verify)");
         }
         None => {
             println!("Checksum:        absent (v1 container)");
@@ -1156,7 +1743,13 @@ fn truncate_display(s: &str, max: usize) -> String {
     }
 }
 
-fn run_verify(input: &Path, quiet: bool) -> Result<()> {
+fn run_verify(
+    input: &Path,
+    dictionary: Option<&[u8]>,
+    quiet: bool,
+    json_progress: bool,
+    password: Option<&[u8]>,
+) -> Result<()> {
     let _ = quiet;
     let result = list_archive(input).ok();
     let total = match &result {
@@ -1164,22 +1757,23 @@ fn run_verify(input: &Path, quiet: bool) -> Result<()> {
         Some(ListResult::Pack(p)) => p.total_original_len(),
         None => 0,
     };
-    let pb = make_progress_bar(total, "verifying");
-    let progress = pb.as_ref().map(|bar| {
-        let bar = bar.clone();
-        move |done: u64, total_hint: u64| {
-            if total_hint > 0 {
-                bar.set_length(total_hint);
-            }
-            bar.set_position(done);
-        }
-    });
+    let pb = make_progress_bar(total, "verifying", quiet, json_progress);
+    let progress = make_progress_fn(json_progress, pb.as_ref());
     let progress_ref = progress
         .as_ref()
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
 
     let start = Instant::now();
-    let written = verify_file(input, progress_ref)?;
+    let written = if peek_version(input).ok() == Some(VERSION_V5) {
+        let password = password.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this is an encrypted archive (v5); pass --password-env or --password-file"
+            )
+        })?;
+        verify_file_encrypted(input, password, dictionary, progress_ref)?
+    } else {
+        verify_file_dict(input, dictionary, progress_ref)?
+    };
     if let Some(bar) = pb {
         bar.finish_and_clear();
     }
@@ -1193,6 +1787,9 @@ fn run_verify(input: &Path, quiet: bool) -> Result<()> {
     match result {
         Some(ListResult::Single(i)) if i.header.has_checksum() => {
             println!("Checksum: valid (SHA-256)");
+        }
+        Some(ListResult::Single(i)) if i.encryption.is_some() => {
+            println!("Checksum: valid (inner v2 SHA-256)");
         }
         Some(ListResult::Single(_)) => {
             println!("Checksum: not present (v1); size check passed");
@@ -1260,8 +1857,8 @@ fn run_grep(pattern: &str, archive: &Path, max_size: u64, json: bool) -> Result<
     Ok(())
 }
 
-fn run_seal(archive: &Path, json: bool, quiet: bool) -> Result<()> {
-    let info = seal_archive(archive)?;
+fn run_seal(archive: &Path, blake3: bool, json: bool, quiet: bool) -> Result<()> {
+    let info = seal_archive_with(archive, blake3)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&info)?);
     } else if !quiet {
@@ -1269,7 +1866,7 @@ fn run_seal(archive: &Path, json: bool, quiet: bool) -> Result<()> {
             "Sealed {} → {} ({})",
             info.archive.display(),
             info.sidecar.display(),
-            &info.sha256[..16]
+            &info.sha256[..16.min(info.sha256.len())]
         );
     }
     Ok(())
@@ -1284,7 +1881,7 @@ fn run_check(archive: &Path, json: bool, quiet: bool) -> Result<()> {
             "OK {} matches seal {} ({})",
             info.archive.display(),
             info.sidecar.display(),
-            &info.sha256[..16]
+            &info.sha256[..16.min(info.sha256.len())]
         );
     }
     Ok(())
@@ -1358,8 +1955,13 @@ fn print_decompress_stats(stats: &IoStats, elapsed: Duration, show_time: bool) {
     }
 }
 
-fn make_progress_bar(total: u64, msg: &str) -> Option<ProgressBar> {
-    if !io::stderr().is_terminal() {
+fn make_progress_bar(
+    total: u64,
+    msg: &str,
+    quiet: bool,
+    json_progress: bool,
+) -> Option<ProgressBar> {
+    if quiet || json_progress || !io::stderr().is_terminal() {
         return None;
     }
     if total > 0 && total < 1024 * 1024 {
@@ -1466,7 +2068,7 @@ fn run_benchmark(
 
 fn timed_compress(input: &Path, output: &Path, level: i32, threads: u32) -> Result<TimedStats> {
     let start = Instant::now();
-    let stats = compress_file_opts(input, output, level, threads, true, None)?;
+    let stats = compress_file_opts_dict(input, output, level, threads, true, None, None)?;
     let elapsed = start.elapsed();
     Ok(TimedStats {
         output_bytes: stats.output_bytes,

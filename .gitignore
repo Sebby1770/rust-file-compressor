@@ -1,1 +1,4 @@
 /target
+
+# proptest failure seeds are regenerated locally when a case fails
+tests/*.proptest-regressions

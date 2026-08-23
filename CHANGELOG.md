@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.7.0] — 2026-08-23
+
+### Added
+- **Authenticated encryption (format v5)** — AES-256-GCM wrapping a complete v2
+  container. Argon2id KDF (default **m=4096 KiB, t=2, p=1**). Password via
+  `--password-env` or `--password-file` only (never argv). `decompress` /
+  `verify` detect v5 and require the same flags. Wrong password is a clear error.
+- **Streaming pack (format v4)** — append-friendly member records with a
+  terminator trailer. `pack --streaming` writes v4; default pack remains v3.
+  `unpack`, `list`, `info`, `verify`, `cat`, `diff`, `tree`, `grep`, and `repack`
+  accept v4. Optional per-member `mtime` / `mode` restored on unpack (unix mode).
+- **`rzc update`** — add/replace/delete pack members; copies existing compressed
+  blobs and recompresses only new files. `--force` rewrites in place via temp+rename.
+- **`rzc merge`** — concatenate packs; later archive wins on path collision.
+  Output v3 unless `--streaming`.
+- **`--preset adaptive`** — samples the first 64 KiB, compares zstd level 3 vs 15,
+  keeps 3 unless 15 is at least 5% smaller. Works for compress and pack.
+- **`--progress json`** — JSON lines on stderr: `{"event":"progress","bytes":N,"total":M}`.
+  `-q` still suppresses human bars.
+- **`rzc serve`** — tiny localhost HTTP server (`GET /` HTML listing,
+  `GET /raw/<path>` decompressed member). Binds `127.0.0.1:8733` by default.
+- **BLAKE3 sidecar** — `rzc seal --blake3` writes `.rzst.blake3`; `rzc check`
+  accepts either sidecar.
+- Library APIs: `encrypt_file`, `decrypt_file`, `compress_file_encrypted`,
+  `decompress_file_encrypted`, `update_archive`, `merge_archives`,
+  `choose_adaptive_level`, FastCDC/`blake3` helpers in `chunk`.
+- Code split into modules (`format`, `compress`, `pack`, `crypto`, `chunk`,
+  `grep`, `seal`, `serve`, `progress`, `util`) without changing v1/v2/v3 layout.
+
+### Security
+- Encryption is **authenticated** (AES-256-GCM). Tampering fails closed.
+- Dictionaries are still **not** stored in the container.
+- Passwords are never logged. Prefer `--password-env` over files with weak perms.
+
+### Changed
+- Version **0.7.0**
+- Single-file v1/v2 and pack v3 remain fully bit-compatible
+
+## [0.6.0] — 2026-07-22
+
+### Added
+- **zstd dictionaries** — `rzc dict train` trains a dictionary from a corpus of
+  at least 8 similar files (`--max-size` caps it); `--dictionary` applies it on
+  `compress` and `decompress` for far better ratios on many small files. The v2
+  container is unchanged — a dictionary-compressed payload is a standard zstd
+  frame — so the dictionary is not stored and must be retained to decode.
+- **Parallel recursive compress** — `compress --recursive` compresses independent
+  files across cores with rayon; output is sorted by path for stable results.
+- Library APIs: `compress_bytes_dict`, `compress_file_opts_dict`,
+  `decompress_reader_dict`, `decompress_file_opts_dict`, `decompress_to_path_dict`,
+  and the `dict` module (`train_dictionary`, `DEFAULT_MAX_DICT_SIZE`).
+
+### Fixed
+
+- `rzc verify` could not check a dictionary-compressed file, yet its own error
+  told the user to "pass --dictionary <file>" — a flag `verify` did not have.
+  `verify` now accepts `--dictionary` (and `verify_file_dict` is exposed from
+  the library), so the advice the error gives is actually actionable.
+
+- **Denial of service on malformed pack archives** — every v3 member reader passed
+  an attacker-controlled length straight to `vec![0; declared]`. A 69-byte archive
+  declaring a 281 TB payload aborted the process (`memory allocation … failed`)
+  before any validation. Member blobs are now read through a bounded reader, so an
+  absurd length is an ordinary error; `list` also verifies it skipped a member's
+  full declared payload rather than reporting a truncated archive as valid.
+- CI is green again: 10 `rustfmt` violations and a `clippy::too_many_arguments`
+  error in `run_unpack` (present on `main`) are resolved.
+
+### Changed
+- Version **0.6.0**
+- Single-file v2 and pack v3 formats remain fully compatible
+
 ## [0.5.0] — 2026-07-21
 
 ### Added
