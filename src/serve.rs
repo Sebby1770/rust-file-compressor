@@ -266,6 +266,20 @@ a:hover {{ color: var(--brass); }}
 .kind[data-kind="code"] {{ background: #8eb7dd; }}
 .kind[data-kind="image"] {{ background: #e07a5f; }}
 .empty {{ text-align: left; color: rgba(244, 234, 220, 0.7); }}
+.filter {{
+  display: block;
+  width: min(420px, 100%);
+  margin: 0 0 16px;
+}}
+.filter input {{
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  color: var(--paper);
+  background: rgba(255, 250, 243, 0.04);
+  font: inherit;
+}}
 @media (max-width: 720px) {{
   .stats {{ grid-template-columns: 1fr 1fr; }}
   th:nth-child(3), td:nth-child(3) {{ display: none; }}
@@ -283,11 +297,27 @@ a:hover {{ color: var(--brass); }}
     <div class="stat"><span>Archive</span><strong>{stored}</strong></div>
     <div class="stat"><span>Ratio</span><strong>{ratio}%</strong></div>
   </section>
+  <label class="filter">
+    <input id="member-filter" type="search" placeholder="Filter members" aria-label="Filter members">
+  </label>
   <table>
     <thead><tr><th>Path</th><th>Original</th><th>Stored</th><th>Ratio</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
 </main>
+<script>
+(function () {{
+  var box = document.getElementById("member-filter");
+  box.addEventListener("input", function () {{
+    var query = box.value.toLowerCase();
+    var rows = document.querySelectorAll("tbody tr");
+    for (var i = 0; i < rows.length; i++) {{
+      var text = rows[i].textContent.toLowerCase();
+      rows[i].hidden = query !== "" && text.indexOf(query) === -1;
+    }}
+  }});
+}})();
+</script>
 </body>
 </html>"#,
         version = info.version,

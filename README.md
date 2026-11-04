@@ -2,7 +2,7 @@
 
 `rzc` is a fast Rust command-line compressor. It stores data in a compact `.rzst` container and uses [zstd](https://facebook.github.io/zstd/) to beat classic `zip -9` on both speed and compression ratio for text-heavy inputs.
 
-**Version:** 0.8.0
+**Version:** 0.9.0
 
 ## Features
 
@@ -15,12 +15,14 @@
 - **Deltas** — `delta` / `patch` rebuild a file from a base plus a compressed instruction stream
 - **Split / join** — checksummed `RZCP` parts for moving a large file, including an `.rzst` archive
 - **Content hash** — `hash` prints SHA-256 of a file, or of the decoded payload with `--decode`
+- **`tune`** — compare zstd levels 1, 6, 12, and 19 (up to 8 MiB) and recommend the smallest, or `store`
+- **`explain`** — say whether a single-file archive or a pack shrank, or the extra bytes are container overhead
 - **zstd dictionaries** — `dict train` builds a dictionary from a corpus of similar files; `--dictionary` uses it on compress/decompress for far better ratios on many small files
 - **Parallel directory mode** — recursive compress fans out across cores with [rayon](https://docs.rs/rayon)
 - **Selective unpack** — `--only path` and `--strip-components N`
 - **`update` / `merge`** — add/replace/delete pack members; concatenate packs (later wins)
 - **`cat` / `diff` / `tree` / `grep`** — stream one member; compare archives; tree view; search text
-- **`serve`** — tiny localhost HTTP browser for pack archives
+- **`serve`** — tiny localhost HTTP browser for pack archives, with a member filter
 - **Backward compatible** — still reads version 1 files (no checksum)
 - **`list` / `info`** — inspect members, sizes, ratios (optional `--json`)
 - **Integrity** — `verify` decompresses to a sink; `seal` / `check` sidecars (SHA-256 or BLAKE3)
@@ -85,6 +87,17 @@ rzc join parts/ -o bundle.rzst
 rzc hash notes.txt
 rzc hash --decode notes.txt.rzst
 ```
+
+### Tune and explain (0.9)
+
+```sh
+rzc tune notes.txt
+rzc tune notes.txt --json
+rzc explain notes.txt.rzst
+rzc explain bundle.rzst
+```
+
+`tune` measures zstd payload sizes at levels 1, 6, 12, and 19 and recommends the smallest, or `store` when nothing beats the original size. It refuses files larger than 8 MiB and does not write an output. `explain` prints pack member paths and a one-line verdict: the archive `shrank`, or the extra bytes are container `overhead`.
 
 ## Usage
 
@@ -276,7 +289,7 @@ rzc bench large.txt --json
 | `--only PATH` | unpack | Extract a single member |
 | `--strip-components N` | unpack | Strip N leading path components |
 | `--blake3` | seal | Write a BLAKE3 sidecar |
-| `--json` | info, list, pack, unpack, diff, bench, doctor, split, join, delta, patch, hash | Machine-readable output |
+| `--json` | info, list, pack, unpack, diff, bench, doctor, split, join, delta, patch, hash, tune, explain | Machine-readable output |
 | `--keep-artifacts` | bench | Keep temporary `.rzst` / `.zip` files |
 | `--port` / `--host` | serve | Bind address (default `127.0.0.1:8733`) |
 

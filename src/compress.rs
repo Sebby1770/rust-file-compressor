@@ -894,3 +894,156 @@ pub fn decompress_dir_recursive_ex(
 pub fn decrypt_if_needed(data: Vec<u8>, password: Option<&[u8]>) -> Result<Vec<u8>> {
     maybe_decrypt_container(data, password)
 }
+
+/// Largest input `tune` will measure.
+pub const TUNE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+const TUNE_LEVELS: [i32; 4] = [1, 6, 12, 19];
+
+/// One measured zstd payload size.
+#[derive(Debug, Clone, Serialize)]
+pub struct TuneLevel {
+    pub level: i32,
+    pub bytes: u64,
+}
+
+/// A zstd level, or uncompressed `store` when nothing is smaller than the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuneRecommendation {
+    Level(i32),
+    Store,
+}
+
+impl Serialize for TuneRecommendation {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match *self {
+            TuneRecommendation::Level(level) => serializer.serialize_i32(level),
+            TuneRecommendation::Store => serializer.serialize_str("store"),
+        }
+    }
+}
+
+/// Result of comparing zstd payload sizes at levels 1, 6, 12, and 19.
+#[derive(Debug, Clone, Serialize)]
+pub struct TuneReport {
+    pub recommendation: TuneRecommendation,
+    pub levels: Vec<TuneLevel>,
+}
+
+/// Measure zstd payload sizes for an in-memory buffer. Does not write a file.
+///
+/// The recommendation is the smallest payload that is strictly smaller than
+/// `data`. Equal sizes keep the lower level. If no level beats the original
+/// length, the recommendation is [`TuneRecommendation::Store`].
+pub fn tune_bytes(data: &[u8]) -> Result<TuneReport> {
+    if data.len() as u64 > TUNE_MAX_BYTES {
+        bail!(
+            "input is larger than 8 MiB ({} bytes); tune only accepts files up to 8 MiB",
+            data.len()
+        );
+    }
+    let mut levels = Vec::with_capacity(TUNE_LEVELS.len());
+    let mut best: Option<(i32, usize)> = None;
+    for level in TUNE_LEVELS {
+        let payload = zstd_compress_raw(data, level, 1)?;
+        let bytes = payload.len();
+        levels.push(TuneLevel {
+            level,
+            bytes: bytes as u64,
+        });
+        if bytes < data.len() && best.is_none_or(|(_, best_bytes)| bytes < best_bytes) {
+            best = Some((level, bytes));
+        }
+    }
+    let recommendation = match best {
+        Some((level, _)) => TuneRecommendation::Level(level),
+        None => TuneRecommendation::Store,
+    };
+    Ok(TuneReport {
+        recommendation,
+        levels,
+    })
+}
+
+/// Read `path` and measure it. Files larger than 8 MiB are rejected before the read.
+pub fn tune_file(path: &Path) -> Result<TuneReport> {
+    let len = fs::metadata(path)
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .len();
+    if len > TUNE_MAX_BYTES {
+        bail!(
+            "{} is larger than 8 MiB ({} bytes); tune refuses files over 8 MiB",
+            path.display(),
+            len
+        );
+    }
+    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    tune_bytes(&data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counter_bytes(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        let mut counter = 0_u64;
+        while out.len() < n {
+            out.extend_from_slice(&sha256(&counter.to_le_bytes()));
+            counter += 1;
+        }
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn tune_picks_a_level_for_repetitive_input() {
+        let data = b"rzc tune sample ".repeat(512);
+        let report = tune_bytes(&data).unwrap();
+        let TuneRecommendation::Level(level) = report.recommendation else {
+            panic!("repetitive input should compress, got store");
+        };
+        assert!(TUNE_LEVELS.contains(&level));
+        let chosen = report
+            .levels
+            .iter()
+            .find(|row| row.level == level)
+            .expect("chosen level is measured");
+        assert!(chosen.bytes < data.len() as u64);
+        let smallest = report
+            .levels
+            .iter()
+            .filter(|row| row.bytes < data.len() as u64)
+            .map(|row| row.bytes)
+            .min()
+            .unwrap();
+        assert_eq!(chosen.bytes, smallest);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"recommendation\""));
+        assert!(json.contains("\"levels\""));
+        assert!(!json.contains("\"store\""));
+    }
+
+    #[test]
+    fn tune_stores_incompressible_input() {
+        let data = counter_bytes(4096);
+        let report = tune_bytes(&data).unwrap();
+        assert_eq!(report.recommendation, TuneRecommendation::Store);
+        assert!(report
+            .levels
+            .iter()
+            .all(|row| row.bytes >= data.len() as u64));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"recommendation\":\"store\""));
+    }
+
+    #[test]
+    fn tune_rejects_more_than_8_mib() {
+        let data = vec![1_u8; TUNE_MAX_BYTES as usize + 1];
+        let err = tune_bytes(&data).unwrap_err().to_string();
+        assert!(err.contains("8 MiB"), "{err}");
+    }
+}

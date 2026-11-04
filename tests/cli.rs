@@ -75,6 +75,8 @@ fn help_lists_every_subcommand() {
         "join",
         "delta",
         "patch",
+        "tune",
+        "explain",
     ] {
         assert!(help.contains(sub), "--help output is missing `{sub}`");
     }
@@ -1223,5 +1225,95 @@ fn hash_of_a_file_matches_the_decoded_archive() -> Result<()> {
         .success()
         .stdout(predicate::str::contains(hex_digest.as_str()))
         .stdout(predicate::str::contains("\"decoded\":true"));
+    Ok(())
+}
+
+fn sha_counter(n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n);
+    let mut counter = 0_u64;
+    while out.len() < n {
+        out.extend_from_slice(&rust_file_compressor::sha256(&counter.to_le_bytes()));
+        counter += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn tune_recommends_a_level_or_store() -> Result<()> {
+    let temp = tempdir()?;
+    let compressible = temp.path().join("notes.txt");
+    fs::write(&compressible, sample_text())?;
+    rzc()
+        .arg("tune")
+        .arg(&compressible)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("recommend"))
+        .stdout(predicate::str::contains("store").not());
+
+    rzc()
+        .args(["tune", "--json"])
+        .arg(&compressible)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"recommendation\""));
+
+    let noise = temp.path().join("noise.bin");
+    fs::write(&noise, sha_counter(4096))?;
+    rzc()
+        .arg("tune")
+        .arg(&noise)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("recommend"))
+        .stdout(predicate::str::contains("store"));
+    Ok(())
+}
+
+#[test]
+fn explain_pack_paths_and_shrink_verdict() -> Result<()> {
+    let temp = tempdir()?;
+    let tree = temp.path().join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(tree.join("a.txt"), b"a")?;
+    fs::write(tree.join("b.txt"), b"bb")?;
+    fs::write(tree.join("c.txt"), b"ccc")?;
+    let archive = temp.path().join("tiny.rzst");
+    rzc()
+        .arg("pack")
+        .arg(&tree)
+        .arg("-o")
+        .arg(&archive)
+        .assert()
+        .success();
+    rzc()
+        .arg("explain")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a.txt"))
+        .stdout(predicate::str::contains("b.txt"))
+        .stdout(predicate::str::contains("c.txt"))
+        .stdout(predicate::str::contains("overhead"));
+
+    let input = temp.path().join("sample.txt");
+    let compressed = temp.path().join("sample.rzst");
+    fs::write(&input, sample_text())?;
+    rzc()
+        .arg("compress")
+        .arg(&input)
+        .arg("-o")
+        .arg(&compressed)
+        .assert()
+        .success();
+    rzc()
+        .args(["explain", "--json"])
+        .arg(&compressed)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"verdict\""))
+        .stdout(predicate::str::contains("\"ratio_percent\""))
+        .stdout(predicate::str::contains("shrank"));
     Ok(())
 }

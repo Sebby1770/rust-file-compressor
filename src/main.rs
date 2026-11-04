@@ -19,13 +19,13 @@ use rust_file_compressor::{
     compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive_ex,
     decompress_file_encrypted, decompress_file_opts_dict, decompress_reader_dict,
     decompress_to_path_dict, default_decompressed_path, diff_archives, display_bytes, doctor,
-    emit_json_progress, grep_archive, inspect_file, is_stdio_path, join_parts, list_archive,
-    load_password, merge_archives, pack_directory_opts, peek_version, ratio_percent,
+    emit_json_progress, explain_archive, grep_archive, inspect_file, is_stdio_path, join_parts,
+    list_archive, load_password, merge_archives, pack_directory_opts, peek_version, ratio_percent,
     read_delta_archive, repack_archive, resolve_threads, seal_archive_with, serve_archive,
-    split_file, unpack_archive_opts, update_archive, verify_file_dict, verify_file_encrypted,
-    write_delta_archive, ArchiveInfo, DiffResult, DiffStatus, EncryptParams, IoStats, ListResult,
-    PackInfo, PackOpts, Preset, UnpackOpts, UpdateOpts, DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL,
-    VERSION_V5,
+    split_file, tune_file, unpack_archive_opts, update_archive, verify_file_dict,
+    verify_file_encrypted, write_delta_archive, ArchiveInfo, DiffResult, DiffStatus, EncryptParams,
+    IoStats, ListResult, PackInfo, PackOpts, Preset, TuneRecommendation, UnpackOpts, UpdateOpts,
+    DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL, VERSION_V5,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -570,6 +570,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Measure zstd levels 1, 6, 12, and 19 and recommend the smallest.
+    Tune {
+        /// File to measure. Refuses inputs larger than 8 MiB.
+        file: PathBuf,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explain whether an archive shrank or grew from container overhead.
+    Explain {
+        /// Single-file or pack .rzst archive.
+        archive: PathBuf,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -886,6 +906,8 @@ fn main() -> Result<()> {
             force,
             json,
         } => run_patch(&old, &patch, &output, force, quiet, json)?,
+        Commands::Tune { file, json } => run_tune(&file, json)?,
+        Commands::Explain { archive, json } => run_explain(&archive, json)?,
     }
 
     Ok(())
@@ -1140,6 +1162,57 @@ impl Write for HashWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn run_tune(input: &Path, json: bool) -> Result<()> {
+    let report = tune_file(input)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).context("encoding tune json")?
+        );
+        return Ok(());
+    }
+    println!("{}", input.display());
+    for level in &report.levels {
+        println!("level {}: {} bytes", level.level, level.bytes);
+    }
+    match report.recommendation {
+        TuneRecommendation::Level(level) => println!("recommend level {level}"),
+        TuneRecommendation::Store => println!("recommend store"),
+    }
+    Ok(())
+}
+
+fn run_explain(archive: &Path, json: bool) -> Result<()> {
+    let report = explain_archive(archive)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).context("encoding explain json")?
+        );
+        return Ok(());
+    }
+    println!("{}", archive.display());
+    for member in &report.members {
+        println!("{member}");
+    }
+    let detail = match report.verdict {
+        "shrank" => format!(
+            "the archive shrank to {:.2}% of the original ({} vs {} bytes)",
+            report.ratio_percent, report.archive_bytes, report.original_bytes
+        ),
+        "overhead" => format!(
+            "the overhead is from the container ({} archive bytes vs {} original bytes)",
+            report.archive_bytes, report.original_bytes
+        ),
+        other => format!(
+            "{other} size ({} archive bytes vs {} original bytes)",
+            report.archive_bytes, report.original_bytes
+        ),
+    };
+    println!("verdict: {detail}");
+    Ok(())
 }
 
 fn run_hash(

@@ -1,8 +1,8 @@
 [package]
 name = "rust-file-compressor"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
-description = "A fast Rust file compressor CLI with zstd, pack archives, authenticated encryption, smart store, deltas, and content hashing."
+description = "A fast Rust file compressor CLI with zstd, pack archives, authenticated encryption, smart store, deltas, content hashing, tune, and explain."
 license = "MIT"
 readme = "README.md"
 keywords = ["compression", "zstd", "cli", "archive", "encryption"]

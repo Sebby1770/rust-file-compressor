@@ -61,6 +61,17 @@ pub enum ListResult {
     Pack(PackInfo),
 }
 
+/// Why an archive is smaller or larger than the bytes it stores.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplainReport {
+    /// `shrank`, `overhead` (archive larger than the original bytes), or `same`.
+    pub verdict: &'static str,
+    pub ratio_percent: f64,
+    pub archive_bytes: u64,
+    pub original_bytes: u64,
+    pub members: Vec<String>,
+}
+
 /// Result of a pack operation.
 #[derive(Debug, Clone, Serialize)]
 pub struct PackStats {
@@ -537,6 +548,48 @@ pub fn list_archive(path: &Path) -> Result<ListResult> {
         Ok(ListResult::Pack(inspect_pack(path)?))
     } else {
         Ok(ListResult::Single(inspect_file(path)?))
+    }
+}
+
+fn explain_verdict(archive_bytes: u64, original_bytes: u64) -> &'static str {
+    if archive_bytes < original_bytes {
+        "shrank"
+    } else if archive_bytes > original_bytes {
+        "overhead"
+    } else {
+        "same"
+    }
+}
+
+/// Compare an archive's on-disk size with the original bytes it contains.
+///
+/// Pack reports include every member path. Single-file archives leave `members` empty.
+pub fn explain_archive(path: &Path) -> Result<ExplainReport> {
+    match list_archive(path)? {
+        ListResult::Single(info) => {
+            let original_bytes = info.header.original_len;
+            let archive_bytes = info.compressed_size;
+            Ok(ExplainReport {
+                verdict: explain_verdict(archive_bytes, original_bytes),
+                ratio_percent: info.ratio_percent(),
+                archive_bytes,
+                original_bytes,
+                members: Vec::new(),
+            })
+        }
+        ListResult::Pack(info) => {
+            let original_bytes = info.total_original_len();
+            let archive_bytes = info.archive_size;
+            let ratio_percent = info.ratio_percent();
+            let members = info.members.into_iter().map(|member| member.path).collect();
+            Ok(ExplainReport {
+                verdict: explain_verdict(archive_bytes, original_bytes),
+                ratio_percent,
+                archive_bytes,
+                original_bytes,
+                members,
+            })
+        }
     }
 }
 

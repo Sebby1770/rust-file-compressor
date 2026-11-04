@@ -39,8 +39,9 @@ pub use crate::compress::{
     compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive,
     decompress_dir_recursive_ex, decompress_file, decompress_file_encrypted, decompress_file_opts,
     decompress_file_opts_dict, decompress_reader, decompress_reader_dict, decompress_to_path,
-    decompress_to_path_dict, inspect_file, ArchiveInfo, CompressOutcome, CountingSink, DryRunStats,
-    IoStats, Preset, ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL,
+    decompress_to_path_dict, inspect_file, tune_bytes, tune_file, ArchiveInfo, CompressOutcome,
+    CountingSink, DryRunStats, IoStats, Preset, TuneLevel, TuneRecommendation, TuneReport,
+    ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL, TUNE_MAX_BYTES,
 };
 pub use crate::crypto::{
     decrypt_bytes, decrypt_file, encrypt_bytes, encrypt_file, inspect_encrypted, load_password,
@@ -55,11 +56,12 @@ pub use crate::format::{
 };
 pub use crate::grep::{grep_archive, GrepMatch, GrepResult, DEFAULT_GREP_MAX_SIZE};
 pub use crate::pack::{
-    archive_tree, cat_member, diff_archives, extract_pack_member, format_path_tree, inspect_pack,
-    list_archive, merge_archives, pack_directory, pack_directory_opts, repack_archive,
-    unpack_archive, unpack_archive_opts, update_archive, verify_pack, DiffEntry, DiffResult,
-    DiffStatus, ListResult, MergeStats, PackInfo, PackOpts, PackStats, RepackStats,
-    UnpackMemberStats, UnpackOpts, UnpackStats, UpdateOpts, UpdateStats,
+    archive_tree, cat_member, diff_archives, explain_archive, extract_pack_member,
+    format_path_tree, inspect_pack, list_archive, merge_archives, pack_directory,
+    pack_directory_opts, repack_archive, unpack_archive, unpack_archive_opts, update_archive,
+    verify_pack, DiffEntry, DiffResult, DiffStatus, ExplainReport, ListResult, MergeStats,
+    PackInfo, PackOpts, PackStats, RepackStats, UnpackMemberStats, UnpackOpts, UnpackStats,
+    UpdateOpts, UpdateStats,
 };
 pub use crate::progress::{emit_json_progress, json_progress_callback, ProgressFn};
 pub use crate::seal::{

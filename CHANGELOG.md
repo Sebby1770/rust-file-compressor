@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.0] — 2026-11-04
+
+### Added
+- **`rzc tune`** — measure zstd payload size at levels 1, 6, 12, and 19 and recommend the smallest, or `store` when nothing beats the original size. Refuses files larger than 8 MiB and does not write an output file. `--json` prints `recommendation` and `levels`.
+- **`rzc explain`** — for a single-file `.rzst` or a pack, list member paths and give a one-line verdict: `shrank`, or `overhead` when the archive is larger than the original bytes because of the container. `--json` includes `verdict` and `ratio_percent`.
+- **Serve filter** — the pack listing page has a search box that hides member rows whose text does not match.
+
+### Changed
+- Version **0.9.0**
+
 ## [0.8.0] — 2026-11-04
 
 ### Added
