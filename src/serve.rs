@@ -31,35 +31,10 @@ pub fn serve_archive(archive: &Path, listener: TcpListener) -> Result<()> {
 
 /// Handle a single HTTP client connection.
 pub fn handle_client(mut stream: TcpStream, archive: &Path) -> Result<()> {
-    let mut buf = vec![0_u8; 0];
-    let mut tmp = [0_u8; 1024];
-    loop {
-        if buf.len() > 64 * 1024 {
-            let _ = write_response(&mut stream, 413, "text/plain", b"header too large");
-            return Ok(());
-        }
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let header_text = String::from_utf8_lossy(&buf);
-    let request_line = header_text.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-
-    if method != "GET" && method != "HEAD" {
-        write_response(&mut stream, 405, "text/plain", b"method not allowed")?;
+    let Some((method, path)) = read_request(&mut stream)? else {
         return Ok(());
-    }
-
-    let path = target.split('?').next().unwrap_or("/");
-    let response = match route(path, archive) {
+    };
+    let response = match route(&path, archive) {
         Ok(resp) => resp,
         Err(err) => HttpResponse {
             status: 400,
@@ -67,17 +42,86 @@ pub fn handle_client(mut stream: TcpStream, archive: &Path) -> Result<()> {
             body: format!("{err:#}").into_bytes(),
         },
     };
+    send(&mut stream, &method, response)
+}
 
+/// Serve the product website until the listener is dropped.
+pub fn serve_site(listener: TcpListener) -> Result<()> {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                if let Err(err) = handle_site_client(stream) {
+                    eprintln!("site: {err:#}");
+                }
+            }
+            Err(err) => eprintln!("site accept: {err}"),
+        }
+    }
+    Ok(())
+}
+
+/// One request for the product website.
+pub fn handle_site_client(mut stream: TcpStream) -> Result<()> {
+    let Some((method, path)) = read_request(&mut stream)? else {
+        return Ok(());
+    };
+    let response = if path == "/" {
+        HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: include_str!("site.html").as_bytes().to_vec(),
+        }
+    } else {
+        HttpResponse {
+            status: 404,
+            content_type: "text/plain; charset=utf-8",
+            body: b"not found".to_vec(),
+        }
+    };
+    send(&mut stream, &method, response)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Option<(String, String)>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 1024];
+    loop {
+        if buf.len() > 64 * 1024 {
+            let _ = write_response(stream, 413, "text/plain", b"header too large");
+            return Ok(None);
+        }
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header_text = String::from_utf8_lossy(&buf);
+    let request_line = header_text.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/");
+    if method != "GET" && method != "HEAD" {
+        write_response(stream, 405, "text/plain", b"method not allowed")?;
+        return Ok(None);
+    }
+    let path = target.split('?').next().unwrap_or("/").to_string();
+    Ok(Some((method, path)))
+}
+
+fn send(stream: &mut TcpStream, method: &str, response: HttpResponse) -> Result<()> {
     if method == "HEAD" {
         write_headers(
-            &mut stream,
+            stream,
             response.status,
             response.content_type,
             response.body.len(),
         )?;
     } else {
         write_response(
-            &mut stream,
+            stream,
             response.status,
             response.content_type,
             &response.body,
@@ -151,20 +195,18 @@ fn list_html(archive: &Path) -> Result<HttpResponse> {
 <title>{title}</title>
 <style>
 :root {{
-  color-scheme: dark;
-  --ink: #14110e;
-  --paper: #f4eadc;
-  --brass: #e2b15a;
-  --line: rgba(244, 234, 220, 0.14);
+  color-scheme: light;
+  --ink: #161513;
+  --paper: #f4f0e8;
+  --brass: #d6452e;
+  --line: rgba(22, 21, 19, 0.12);
 }}
 * {{ box-sizing: border-box; }}
 body {{
   margin: 0;
   min-height: 100vh;
-  color: var(--paper);
-  background:
-    radial-gradient(circle at 0 0, rgba(226, 177, 90, 0.16), transparent 24rem),
-    linear-gradient(165deg, #1b1714, var(--ink) 42%, #1d2822);
+  color: var(--ink);
+  background: linear-gradient(180deg, #f7f4ee, var(--paper) 40%, #e9e2d6);
   font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
 }}
 main {{
@@ -190,7 +232,7 @@ h1 {{
 }}
 .path {{
   margin: 12px 0 0;
-  color: rgba(244, 234, 220, 0.62);
+  color: #6d675f;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: 0.82rem;
   overflow-wrap: anywhere;
@@ -205,11 +247,11 @@ h1 {{
   border: 1px solid var(--line);
   border-radius: 16px;
   padding: 14px 16px;
-  background: rgba(255, 250, 243, 0.04);
+  background: #fffdf8;
 }}
 .stat span {{
   display: block;
-  color: rgba(244, 234, 220, 0.58);
+  color: #6d675f;
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.14em;
@@ -228,7 +270,7 @@ table {{
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 18px;
-  background: rgba(255, 250, 243, 0.03);
+  background: #fffdf8;
 }}
 th, td {{
   padding: 13px 16px;
@@ -236,7 +278,7 @@ th, td {{
   border-bottom: 1px solid var(--line);
 }}
 th {{
-  color: rgba(244, 234, 220, 0.55);
+  color: #6d675f;
   font-size: 0.68rem;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -246,7 +288,7 @@ td:not(:first-child), th:not(:first-child) {{
   font-variant-numeric: tabular-nums;
 }}
 tr:last-child td {{ border-bottom: 0; }}
-tr:hover td {{ background: rgba(226, 177, 90, 0.06); }}
+tr:hover td {{ background: rgba(214, 69, 46, 0.06); }}
 a {{
   display: inline-flex;
   align-items: center;
@@ -265,7 +307,7 @@ a:hover {{ color: var(--brass); }}
 .kind[data-kind="text"] {{ background: #9dcea8; }}
 .kind[data-kind="code"] {{ background: #8eb7dd; }}
 .kind[data-kind="image"] {{ background: #e07a5f; }}
-.empty {{ text-align: left; color: rgba(244, 234, 220, 0.7); }}
+.empty {{ text-align: left; color: #6d675f; }}
 .filter {{
   display: block;
   width: min(420px, 100%);
@@ -276,8 +318,8 @@ a:hover {{ color: var(--brass); }}
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 12px 14px;
-  color: var(--paper);
-  background: rgba(255, 250, 243, 0.04);
+  color: var(--ink);
+  background: #fffdf8;
   font: inherit;
 }}
 @media (max-width: 720px) {{

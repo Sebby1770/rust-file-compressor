@@ -39,9 +39,11 @@ pub use crate::compress::{
     compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive,
     decompress_dir_recursive_ex, decompress_file, decompress_file_encrypted, decompress_file_opts,
     decompress_file_opts_dict, decompress_reader, decompress_reader_dict, decompress_to_path,
-    decompress_to_path_dict, inspect_file, tune_bytes, tune_file, ArchiveInfo, CompressOutcome,
-    CountingSink, DryRunStats, IoStats, Preset, TuneLevel, TuneRecommendation, TuneReport,
-    ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL, TUNE_MAX_BYTES,
+    decompress_to_path_dict, inspect_file, scan_bytes, scan_directory, scan_report_html,
+    tune_bytes, tune_file, ArchiveInfo, CompressOutcome, CountingSink, DryRunStats, IoStats,
+    Preset, ScanFile, ScanMeasure, ScanReport, TuneLevel, TuneRecommendation, TuneReport,
+    ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL, SCAN_DEFAULT_LIMIT, SCAN_LEVEL, SCAN_MAX_BYTES,
+    SCAN_MAX_LIMIT, TUNE_MAX_BYTES,
 };
 pub use crate::crypto::{
     decrypt_bytes, decrypt_file, encrypt_bytes, encrypt_file, inspect_encrypted, load_password,
@@ -67,11 +69,12 @@ pub use crate::progress::{emit_json_progress, json_progress_callback, ProgressFn
 pub use crate::seal::{
     blake3_sidecar_path, check_seal, seal_archive, seal_archive_with, seal_sidecar_path, SealInfo,
 };
-pub use crate::serve::{handle_client, serve_archive};
+pub use crate::serve::{handle_client, serve_archive, serve_site};
 pub use crate::util::{
-    append_suffix, build_exclude_set, bytes_per_second, default_decompressed_path, display_bytes,
-    format_duration, html_escape, is_excluded, is_stdio_path, normalize_archive_path,
-    ratio_percent, resolve_threads, safe_join, sha256, strip_path_components,
+    append_suffix, build_exclude_set, bytes_per_second, check_overwrite, default_decompressed_path,
+    display_bytes, format_duration, html_escape, is_excluded, is_stdio_path,
+    normalize_archive_path, ratio_percent, resolve_threads, safe_join, sha256,
+    strip_path_components,
 };
 pub use crate::volumes::{join_bytes, join_parts, split_bytes, split_file, JoinStats, SplitStats};
 

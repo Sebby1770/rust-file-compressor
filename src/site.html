@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rzc</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #161513;
+    --paper: #f4f0e8;
+    --card: #fffdf8;
+    --muted: #6d675f;
+    --line: rgba(22, 21, 19, 0.12);
+    --mark: #d6452e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    color: var(--ink);
+    background:
+      linear-gradient(180deg, #f7f4ee 0%, var(--paper) 38%, #e9e2d6 100%);
+    font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  }
+  a { color: inherit; }
+  .wrap {
+    width: min(1040px, calc(100% - 40px));
+    margin: 0 auto;
+  }
+  header, footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 22px 0;
+  }
+  .mark {
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: 1.6rem;
+    letter-spacing: -0.04em;
+    text-decoration: none;
+  }
+  .mark span { color: var(--mark); }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    min-height: 42px;
+    padding: 0 14px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 0.92rem;
+    text-decoration: none;
+  }
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(16rem, 0.85fr);
+    gap: 36px;
+    align-items: end;
+    padding: 18px 0 10px;
+  }
+  .kicker {
+    margin: 0 0 12px;
+    color: var(--mark);
+    font-size: 0.75rem;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+  }
+  h1 {
+    margin: 0;
+    max-width: 11ch;
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: clamp(3.1rem, 7vw, 5.4rem);
+    font-weight: 600;
+    letter-spacing: -0.045em;
+    line-height: 0.92;
+  }
+  .lead {
+    max-width: 38rem;
+    margin: 18px 0 0;
+    color: #3c3832;
+    font-size: 1.12rem;
+    line-height: 1.5;
+  }
+  pre {
+    margin: 0;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 18px 18px 16px;
+    background: #171614;
+    color: #f4f0e8;
+    font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    font-size: 0.84rem;
+    line-height: 1.65;
+  }
+  pre em {
+    color: #e7a093;
+    font-style: normal;
+  }
+  .jobs, .formats {
+    display: grid;
+    gap: 12px;
+    margin: 28px 0;
+  }
+  .jobs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  article, .formats li {
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 16px;
+    background: rgba(255, 253, 248, 0.8);
+  }
+  h2 {
+    margin: 8px 0 14px;
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: clamp(1.8rem, 3vw, 2.5rem);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+  }
+  article h3 {
+    margin: 0 0 8px;
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: 1.35rem;
+    font-weight: 600;
+  }
+  article p, .formats li, footer p {
+    margin: 0;
+    color: #3c3832;
+    line-height: 1.45;
+  }
+  .formats {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0;
+    list-style: none;
+  }
+  .formats strong {
+    display: block;
+    margin-bottom: 6px;
+    font-family: "Iowan Old Style", Palatino, Georgia, serif;
+    font-size: 1.25rem;
+  }
+  footer {
+    color: var(--muted);
+    padding-bottom: 40px;
+  }
+  @media (max-width: 800px) {
+    .hero, .jobs, .formats { grid-template-columns: 1fr; }
+    h1 { max-width: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="mark" href="/">rzc<span>.</span></a>
+      <span class="pill">localhost only</span>
+    </header>
+    <main>
+      <section class="hero">
+        <div>
+          <p class="kicker">File compressor</p>
+          <h1>Smaller files, with the reason written down.</h1>
+          <p class="lead">
+            rzc packs a file or a folder into a <code>.rzst</code> archive, measures whether zstd
+            actually saved anything, and can open the archive as a page on this computer.
+          </p>
+        </div>
+        <pre><em>rzc</em> compress notes.txt
+<em>rzc</em> scan ./data --html scan.html
+<em>rzc</em> explain bundle.rzst
+<em>rzc</em> serve bundle.rzst
+<em>rzc</em> site</pre>
+      </section>
+      <h2>What you can ask it to do</h2>
+      <section class="jobs">
+        <article>
+          <h3>Shrink</h3>
+          <p>Compress one file, or pack a directory. Smart store keeps the original bytes when zstd does not make them smaller.</p>
+        </article>
+        <article>
+          <h3>Explain</h3>
+          <p><code>tune</code> tries four levels. <code>explain</code> says the archive shrank, or the extra bytes are container overhead. <code>scan --html</code> writes a paper report of what would shrink, and still does not write an archive.</p>
+        </article>
+        <article>
+          <h3>Browse</h3>
+          <p><code>rzc serve</code> lists the members of a pack and opens one file at a time. The page stays on this machine.</p>
+        </article>
+      </section>
+      <h2>The container</h2>
+      <ol class="formats">
+        <li><strong>v2</strong>One file and a checksum.</li>
+        <li><strong>v3</strong>A pack of many files.</li>
+        <li><strong>v4</strong>A pack you can append to.</li>
+        <li><strong>v5</strong>The same archive, encrypted.</li>
+        <li><strong>v6</strong>Stored as-is when compression would grow it.</li>
+      </ol>
+    </main>
+    <footer>
+      <p>rzc 0.12.0 · nothing on this page is uploaded</p>
+    </footer>
+  </div>
+</body>
+</html>

@@ -22,7 +22,8 @@ use crate::format::{
 use crate::progress::{copy_with_progress, ProgressFn};
 use crate::util::{
     append_suffix, build_exclude_set, check_overwrite, default_decompressed_path,
-    ensure_parent_dir, is_excluded, ratio_percent, serialize_path, sha256,
+    ensure_parent_dir, html_escape, is_excluded, normalize_archive_path, ratio_percent,
+    serialize_path, sha256,
 };
 
 /// Default zstd level for the balanced preset / CLI default.
@@ -984,6 +985,188 @@ pub fn tune_file(path: &Path) -> Result<TuneReport> {
     tune_bytes(&data)
 }
 
+/// Largest regular file `scan` will read. Larger files are counted and skipped.
+pub const SCAN_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Default number of files `scan` measures.
+pub const SCAN_DEFAULT_LIMIT: usize = 100;
+
+/// Maximum number of files `scan` will measure.
+pub const SCAN_MAX_LIMIT: usize = 500;
+
+/// zstd level used by `scan` (one in-memory pass, no archive header).
+pub const SCAN_LEVEL: i32 = 3;
+
+/// Raw zstd level-3 sizes for one buffer.
+///
+/// `compressed` is the zstd payload size and may be larger than `original`.
+/// `saved` is 0 when the payload is not strictly smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ScanMeasure {
+    pub original: u64,
+    pub compressed: u64,
+    pub saved: u64,
+}
+
+/// One regular file measured by [`scan_directory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanFile {
+    pub path: String,
+    pub original: u64,
+    pub compressed: u64,
+    pub saved: u64,
+}
+
+/// Directory scan: measured files plus how many were skipped for size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanReport {
+    pub files: Vec<ScanFile>,
+    pub skipped_large: u64,
+    pub measured: u64,
+}
+
+/// Measure one buffer at zstd level 3. Does not write an archive.
+///
+/// Rejects inputs larger than 1 MiB before compressing. `saved` is
+/// `original.saturating_sub(compressed)`; it is 0 when zstd does not shrink
+/// the buffer, even if the payload is larger than the input.
+pub fn scan_bytes(data: &[u8]) -> Result<ScanMeasure> {
+    if data.len() as u64 > SCAN_MAX_BYTES {
+        bail!(
+            "input is larger than 1 MiB ({} bytes); scan only measures files up to 1 MiB",
+            data.len()
+        );
+    }
+    let payload = zstd_compress_raw(data, SCAN_LEVEL, 1)?;
+    let original = data.len() as u64;
+    let compressed = payload.len() as u64;
+    Ok(ScanMeasure {
+        original,
+        compressed,
+        saved: original.saturating_sub(compressed),
+    })
+}
+
+/// Measure up to `limit` regular files under `dir` at zstd level 3.
+///
+/// Walks like the rest of the crate: symlinks are not followed, so a link
+/// that escapes `dir` is not read. Hidden names are included. Regular files
+/// larger than 1 MiB increment `skipped_large` and are not read. `limit` is
+/// the maximum number of files measured (at most [`SCAN_MAX_LIMIT`]); further
+/// small files are left unmeasured, while larger files are still counted.
+/// Results are sorted by `saved` descending, then path. Nothing is written.
+pub fn scan_directory(dir: &Path, limit: usize) -> Result<ScanReport> {
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    if limit > SCAN_MAX_LIMIT {
+        bail!("scan limit {limit} exceeds the maximum of {SCAN_MAX_LIMIT}");
+    }
+
+    let mut files = Vec::new();
+    let mut skipped_large = 0_u64;
+    for entry in WalkDir::new(dir).follow_links(false).sort_by_file_name() {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let len = entry
+            .metadata()
+            .with_context(|| format!("reading metadata for {}", path.display()))?
+            .len();
+        if len > SCAN_MAX_BYTES {
+            skipped_large += 1;
+            continue;
+        }
+        if files.len() >= limit {
+            continue;
+        }
+        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        if data.len() as u64 > SCAN_MAX_BYTES {
+            skipped_large += 1;
+            continue;
+        }
+        let measured = scan_bytes(&data)?;
+        let rel = path
+            .strip_prefix(dir)
+            .with_context(|| format!("path {} is not under {}", path.display(), dir.display()))?;
+        files.push(ScanFile {
+            path: normalize_archive_path(rel)?,
+            original: measured.original,
+            compressed: measured.compressed,
+            saved: measured.saved,
+        });
+    }
+
+    files.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.path.cmp(&b.path)));
+    let measured = files.len() as u64;
+    Ok(ScanReport {
+        files,
+        skipped_large,
+        measured,
+    })
+}
+
+/// Paper HTML for a scan. Does not write a file or an archive.
+pub fn scan_report_html(report: &ScanReport) -> String {
+    let rows = report
+        .files
+        .iter()
+        .map(|file| {
+            format!(
+                "<tr><td class=\"path\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&file.path),
+                file.original,
+                file.compressed,
+                file.saved
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rzc scan</title>
+<style>
+  :root {{ color-scheme: light; --ink: #161513; --paper: #f4f0e8; --muted: #6d675f; --line: rgba(22,21,19,0.12); --mark: #d6452e; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; color: var(--ink); background: linear-gradient(180deg, #f7f4ee 0%, var(--paper) 40%, #e9e2d6 100%); font-family: "Avenir Next", "Segoe UI", ui-sans-serif, system-ui, sans-serif; }}
+  main {{ width: min(920px, calc(100% - 40px)); margin: 0 auto; padding: 32px 0 48px; }}
+  h1 {{ margin: 0 0 8px; font-family: "Iowan Old Style", Palatino, Georgia, serif; font-size: clamp(2.4rem, 5vw, 3.6rem); letter-spacing: -0.04em; }}
+  p {{ color: #3c3832; line-height: 1.45; }}
+  .mark {{ color: var(--mark); }}
+  table {{ width: 100%; border-collapse: collapse; background: #fffdf8; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }}
+  th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); }}
+  th {{ color: var(--muted); font-size: 0.78rem; letter-spacing: 0.08em; text-transform: uppercase; }}
+  .path {{ font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; }}
+  @media (max-width: 720px) {{ th:nth-child(3), td:nth-child(3) {{ display: none; }} }}
+</style>
+</head>
+<body>
+<main>
+  <p class="mark">rzc scan</p>
+  <h1>What would shrink.</h1>
+  <p>saved is 0 when zstd does not shrink the file. skipped {skipped} file(s) larger than 1 MiB. measured {measured}. This page is not an archive.</p>
+  <table>
+    <thead><tr><th>path</th><th>original</th><th>compressed</th><th>saved</th></tr></thead>
+    <tbody>
+{rows}
+    </tbody>
+  </table>
+</main>
+</body>
+</html>
+"#,
+        rows = rows,
+        skipped = report.skipped_large,
+        measured = report.measured,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1228,157 @@ mod tests {
         let data = vec![1_u8; TUNE_MAX_BYTES as usize + 1];
         let err = tune_bytes(&data).unwrap_err().to_string();
         assert!(err.contains("8 MiB"), "{err}");
+    }
+
+    #[test]
+    fn scan_bytes_rejects_more_than_1_mib() {
+        let data = vec![1_u8; SCAN_MAX_BYTES as usize + 1];
+        let err = scan_bytes(&data).unwrap_err().to_string();
+        assert!(err.contains("1 MiB"), "{err}");
+    }
+
+    #[test]
+    fn scan_bytes_saved_is_zero_when_zstd_grows() {
+        let data = counter_bytes(4096);
+        let measured = scan_bytes(&data).unwrap();
+        assert_eq!(measured.original, 4096);
+        assert_eq!(measured.saved, 0);
+        assert!(measured.compressed >= measured.original);
+    }
+
+    #[test]
+    fn scan_directory_sorts_savings_and_skips_large_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let text = b"scan sample ".repeat(256);
+        fs::create_dir(dir.join("sub"))?;
+        fs::write(dir.join("sub/notes.txt"), &text)?;
+        fs::write(dir.join("noise.bin"), counter_bytes(4096))?;
+        fs::write(dir.join("b.txt"), &text)?;
+        fs::write(dir.join("a.txt"), &text)?;
+        let big = File::create(dir.join("big.bin"))?;
+        big.set_len(SCAN_MAX_BYTES + 1)?;
+        drop(big);
+
+        let report = scan_directory(dir, SCAN_DEFAULT_LIMIT)?;
+        assert_eq!(report.skipped_large, 1);
+        assert_eq!(report.measured, 4);
+        assert!(report.files.iter().all(|file| file.path != "big.bin"));
+
+        let notes = report
+            .files
+            .iter()
+            .find(|file| file.path == "sub/notes.txt")
+            .expect("nested file is measured");
+        assert!(notes.saved > 0);
+        assert!(notes.compressed < notes.original);
+
+        let noise = report
+            .files
+            .iter()
+            .find(|file| file.path == "noise.bin")
+            .expect("incompressible file is measured");
+        assert_eq!(noise.saved, 0);
+        assert!(noise.compressed >= noise.original);
+
+        let a = report
+            .files
+            .iter()
+            .position(|file| file.path == "a.txt")
+            .unwrap();
+        let b = report
+            .files
+            .iter()
+            .position(|file| file.path == "b.txt")
+            .unwrap();
+        assert!(a < b);
+        assert_eq!(report.files[a].saved, report.files[b].saved);
+        let noise_at = report
+            .files
+            .iter()
+            .position(|file| file.path == "noise.bin")
+            .unwrap();
+        assert!(noise_at > a);
+
+        let json = serde_json::to_string(&report)?;
+        assert!(json.contains("\"files\""));
+        assert!(json.contains("\"saved\""));
+        assert!(json.contains("\"skipped_large\":1"));
+        assert!(json.contains("\"measured\":4"));
+        assert!(!json.contains('\n'));
+        assert_eq!(fs::read_dir(dir)?.count(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_directory_limit_still_counts_later_large_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        fs::write(dir.join("aaa.txt"), b"aaa ".repeat(80))?;
+        fs::write(dir.join("bbb.txt"), b"bbb ".repeat(80))?;
+        let big = File::create(dir.join("zzz.bin"))?;
+        big.set_len(SCAN_MAX_BYTES + 1)?;
+        drop(big);
+
+        let report = scan_directory(dir, 1)?;
+        assert_eq!(report.measured, 1);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, "aaa.txt");
+        assert!(report.files[0].saved > 0);
+        assert_eq!(report.skipped_large, 1);
+
+        let err = scan_directory(dir, SCAN_MAX_LIMIT + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("500"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn scan_directory_rejects_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("f.txt");
+        fs::write(&file, b"hi").unwrap();
+        let err = scan_directory(&file, 10).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "{err}");
+    }
+
+    #[test]
+    fn scan_report_html_escapes_paths_and_lists_saved() {
+        let report = ScanReport {
+            files: vec![ScanFile {
+                path: "notes<script>.txt".into(),
+                original: 10,
+                compressed: 4,
+                saved: 6,
+            }],
+            skipped_large: 2,
+            measured: 1,
+        };
+        let html = scan_report_html(&report);
+        assert!(html.contains("notes&lt;script&gt;.txt"), "{html}");
+        assert!(!html.contains("notes<script>"), "{html}");
+        assert!(html.contains("saved"), "{html}");
+        assert!(html.contains(">6<"), "{html}");
+        assert!(html.contains("skipped 2"), "{html}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_does_not_follow_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("secret.txt"), b"secret secret ".repeat(40))?;
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("keep.txt"), b"keep keep ".repeat(40))?;
+        std::os::unix::fs::symlink(&outside, dir.join("linked"))?;
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("file-link.txt"))?;
+        let report = scan_directory(&dir, 100)?;
+        assert_eq!(report.measured, 1);
+        assert_eq!(report.files[0].path, "keep.txt");
+        assert_eq!(report.skipped_large, 0);
+        Ok(())
     }
 }

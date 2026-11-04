@@ -13,19 +13,20 @@ use clap_complete::{generate, Shell};
 use indicatif::{ProgressBar, ProgressStyle};
 use rust_file_compressor::dict::{train_dictionary, DEFAULT_MAX_DICT_SIZE};
 use rust_file_compressor::{
-    append_suffix, archive_tree, bytes_per_second, cat_member, check_seal, choose_adaptive_level,
-    compress_bytes_dict, compress_bytes_encrypted, compress_bytes_smart, compress_dir_recursive_ex,
-    compress_file_dry_run, compress_file_encrypted, compress_file_opts_dict, compress_file_smart,
-    compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive_ex,
-    decompress_file_encrypted, decompress_file_opts_dict, decompress_reader_dict,
-    decompress_to_path_dict, default_decompressed_path, diff_archives, display_bytes, doctor,
-    emit_json_progress, explain_archive, grep_archive, inspect_file, is_stdio_path, join_parts,
-    list_archive, load_password, merge_archives, pack_directory_opts, peek_version, ratio_percent,
-    read_delta_archive, repack_archive, resolve_threads, seal_archive_with, serve_archive,
-    split_file, tune_file, unpack_archive_opts, update_archive, verify_file_dict,
-    verify_file_encrypted, write_delta_archive, ArchiveInfo, DiffResult, DiffStatus, EncryptParams,
-    IoStats, ListResult, PackInfo, PackOpts, Preset, TuneRecommendation, UnpackOpts, UpdateOpts,
-    DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL, VERSION_V5,
+    append_suffix, archive_tree, bytes_per_second, cat_member, check_overwrite, check_seal,
+    choose_adaptive_level, compress_bytes_dict, compress_bytes_encrypted, compress_bytes_smart,
+    compress_dir_recursive_ex, compress_file_dry_run, compress_file_encrypted,
+    compress_file_opts_dict, compress_file_smart, compress_to_path, decompress_bytes_encrypted,
+    decompress_dir_recursive_ex, decompress_file_encrypted, decompress_file_opts_dict,
+    decompress_reader_dict, decompress_to_path_dict, default_decompressed_path, diff_archives,
+    display_bytes, doctor, emit_json_progress, explain_archive, grep_archive, inspect_file,
+    is_stdio_path, join_parts, list_archive, load_password, merge_archives, pack_directory_opts,
+    peek_version, ratio_percent, read_delta_archive, repack_archive, resolve_threads,
+    scan_directory, scan_report_html, seal_archive_with, serve_archive, serve_site, split_file,
+    tune_file, unpack_archive_opts, update_archive, verify_file_dict, verify_file_encrypted,
+    write_delta_archive, ArchiveInfo, DiffResult, DiffStatus, EncryptParams, IoStats, ListResult,
+    PackInfo, PackOpts, Preset, TuneRecommendation, UnpackOpts, UpdateOpts, DEFAULT_GREP_MAX_SIZE,
+    DEFAULT_LEVEL, SCAN_DEFAULT_LIMIT, SCAN_MAX_LIMIT, VERSION_V5,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -291,6 +292,17 @@ enum Commands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Open the rzc website on localhost.
+    Site {
+        /// TCP port (0 = ephemeral).
+        #[arg(long, default_value_t = 8740)]
+        port: u16,
+
+        /// Bind address (default loopback).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
     },
 
     /// Serve a pack archive over HTTP on localhost.
@@ -590,6 +602,32 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Estimate zstd level 3 savings for files in a directory. Does not write an archive.
+    Scan {
+        /// Directory to scan.
+        directory: PathBuf,
+
+        /// Emit compact JSON (`files`, `skipped_large`, `measured`).
+        #[arg(long)]
+        json: bool,
+
+        /// Maximum number of regular files to measure (1 MiB or smaller).
+        #[arg(
+            long,
+            default_value_t = SCAN_DEFAULT_LIMIT as u64,
+            value_parser = clap::value_parser!(u64).range(0..=(SCAN_MAX_LIMIT as u64))
+        )]
+        limit: u64,
+
+        /// Write a paper HTML report. Does not write an archive.
+        #[arg(long, value_name = "FILE")]
+        html: Option<PathBuf>,
+
+        /// Overwrite the HTML report if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -776,6 +814,7 @@ fn main() -> Result<()> {
         } => {
             run_merge(&archives, &output, streaming, force, json, quiet)?;
         }
+        Commands::Site { port, host } => run_site(&host, port)?,
         Commands::Serve {
             archive,
             port,
@@ -908,6 +947,13 @@ fn main() -> Result<()> {
         } => run_patch(&old, &patch, &output, force, quiet, json)?,
         Commands::Tune { file, json } => run_tune(&file, json)?,
         Commands::Explain { archive, json } => run_explain(&archive, json)?,
+        Commands::Scan {
+            directory,
+            json,
+            limit,
+            html,
+            force,
+        } => run_scan(&directory, limit as usize, json, html.as_deref(), force)?,
     }
 
     Ok(())
@@ -1212,6 +1258,42 @@ fn run_explain(archive: &Path, json: bool) -> Result<()> {
         ),
     };
     println!("verdict: {detail}");
+    Ok(())
+}
+
+fn run_scan(dir: &Path, limit: usize, json: bool, html: Option<&Path>, force: bool) -> Result<()> {
+    if force && html.is_none() {
+        bail!("--force applies only with --html");
+    }
+    let report = scan_directory(dir, limit)?;
+    if let Some(path) = html {
+        check_overwrite(path, force)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+        }
+        fs::write(path, scan_report_html(&report))
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).context("encoding scan json")?
+        );
+        return Ok(());
+    }
+    for file in &report.files {
+        println!(
+            "{} original {} compressed {} saved {}",
+            file.path, file.original, file.compressed, file.saved
+        );
+    }
+    println!(
+        "compressed is the zstd payload size and may be larger than the original; saved is 0 when zstd does not shrink the file"
+    );
+    println!("skipped {} file(s) larger than 1 MiB", report.skipped_large);
     Ok(())
 }
 
@@ -2085,6 +2167,14 @@ fn run_serve(archive: &Path, host: &str, port: u16) -> Result<()> {
     let addr = listener.local_addr()?;
     println!("Listening on http://{addr}/");
     serve_archive(archive, listener)
+}
+
+fn run_site(host: &str, port: u16) -> Result<()> {
+    let listener =
+        TcpListener::bind((host, port)).with_context(|| format!("binding {host}:{port}"))?;
+    let addr = listener.local_addr()?;
+    println!("Listening on http://{addr}/");
+    serve_site(listener)
 }
 
 fn run_cat(

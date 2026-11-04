@@ -2,7 +2,7 @@
 
 `rzc` is a fast Rust command-line compressor. It stores data in a compact `.rzst` container and uses [zstd](https://facebook.github.io/zstd/) to beat classic `zip -9` on both speed and compression ratio for text-heavy inputs.
 
-**Version:** 0.9.0
+**Version:** 0.12.0
 
 ## Features
 
@@ -17,12 +17,14 @@
 - **Content hash** — `hash` prints SHA-256 of a file, or of the decoded payload with `--decode`
 - **`tune`** — compare zstd levels 1, 6, 12, and 19 (up to 8 MiB) and recommend the smallest, or `store`
 - **`explain`** — say whether a single-file archive or a pack shrank, or the extra bytes are container overhead
+- **`scan`** — estimate zstd level 3 savings for regular files up to 1 MiB (`--limit`, `--json`, `--html FILE`); larger files are skipped and no archive is written
 - **zstd dictionaries** — `dict train` builds a dictionary from a corpus of similar files; `--dictionary` uses it on compress/decompress for far better ratios on many small files
 - **Parallel directory mode** — recursive compress fans out across cores with [rayon](https://docs.rs/rayon)
 - **Selective unpack** — `--only path` and `--strip-components N`
 - **`update` / `merge`** — add/replace/delete pack members; concatenate packs (later wins)
 - **`cat` / `diff` / `tree` / `grep`** — stream one member; compare archives; tree view; search text
 - **`serve`** — tiny localhost HTTP browser for pack archives, with a member filter
+- **`site`** — local website for the compressor (`rzc site`, default port 8740)
 - **Backward compatible** — still reads version 1 files (no checksum)
 - **`list` / `info`** — inspect members, sizes, ratios (optional `--json`)
 - **Integrity** — `verify` decompresses to a sink; `seal` / `check` sidecars (SHA-256 or BLAKE3)
@@ -98,6 +100,16 @@ rzc explain bundle.rzst
 ```
 
 `tune` measures zstd payload sizes at levels 1, 6, 12, and 19 and recommends the smallest, or `store` when nothing beats the original size. It refuses files larger than 8 MiB and does not write an output. `explain` prints pack member paths and a one-line verdict: the archive `shrank`, or the extra bytes are container `overhead`.
+
+### Scan (0.10)
+
+```sh
+rzc scan ./data
+rzc scan ./data --limit 50 --json
+rzc scan ./data --html scan.html
+```
+
+`scan` prints each measured relative path and how many bytes zstd level 3 would have `saved`. The compressed size is the raw payload and may be larger than the file; `saved` is 0 in that case. Files over 1 MiB are `skipped` and not read. `--limit` defaults to 100 (maximum 500). `--html` writes that same report as a paper page and refuses to overwrite it unless `--force` is set. No archive is written.
 
 ## Usage
 

@@ -77,6 +77,8 @@ fn help_lists_every_subcommand() {
         "patch",
         "tune",
         "explain",
+        "scan",
+        "site",
     ] {
         assert!(help.contains(sub), "--help output is missing `{sub}`");
     }
@@ -903,6 +905,56 @@ fn adaptive_preset_writes_valid_archive() -> Result<()> {
 }
 
 #[test]
+fn site_page_introduces_the_compressor() -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("rzc"))
+        .args(["site", "--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut line = Vec::new();
+    let mut byte = [0_u8; 1];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !line.contains(&b'\n') && std::time::Instant::now() < deadline {
+        match stdout.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => line.push(byte[0]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = child.kill();
+                return Err(err.into());
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&line);
+    let url = text
+        .trim()
+        .strip_prefix("Listening on ")
+        .unwrap_or("")
+        .trim_end_matches('/');
+    assert!(
+        url.starts_with("http://127.0.0.1:"),
+        "unexpected listen line: {text}"
+    );
+    let addr = url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr)?;
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body)?;
+    let _ = child.kill();
+    let _ = child.wait();
+    let page = String::from_utf8_lossy(&body);
+    assert!(page.contains("Smaller files"), "{page}");
+    assert!(page.contains("scan ./data"), "{page}");
+    Ok(())
+}
+
+#[test]
 fn serve_lists_a_member() -> Result<()> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -1315,5 +1367,110 @@ fn explain_pack_paths_and_shrink_verdict() -> Result<()> {
         .stdout(predicate::str::contains("\"verdict\""))
         .stdout(predicate::str::contains("\"ratio_percent\""))
         .stdout(predicate::str::contains("shrank"));
+    Ok(())
+}
+
+fn saved_of(json: &str, path: &str) -> u64 {
+    let marker = format!("\"path\":\"{path}\"");
+    let start = json
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing {path} in {json}"));
+    let saved_key = "\"saved\":";
+    let rel = json[start..]
+        .find(saved_key)
+        .unwrap_or_else(|| panic!("missing saved in {json}"));
+    let digits = &json[start + rel + saved_key.len()..];
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().expect("saved integer")
+}
+
+#[test]
+fn scan_reports_savings_without_writing_an_archive() -> Result<()> {
+    let temp = tempdir()?;
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("notes.txt"), sample_text())?;
+    fs::write(dir.join("noise.bin"), sha_counter(4096))?;
+
+    let human = rzc().arg("scan").arg(&dir).assert().success();
+    let human = String::from_utf8(human.get_output().stdout.clone()).unwrap();
+    assert!(human.contains("saved"), "{human}");
+    assert!(human.contains("skipped"), "{human}");
+    assert!(human.contains("notes.txt"), "{human}");
+    assert!(human.contains("noise.bin"), "{human}");
+    assert!(!dir.join("notes.txt.rzst").exists());
+    assert!(!dir.join("noise.bin.rzst").exists());
+
+    let json_out = rzc().args(["scan", "--json"]).arg(&dir).assert().success();
+    let json = String::from_utf8(json_out.get_output().stdout.clone()).unwrap();
+    assert!(json.contains("\"saved\""), "{json}");
+    assert!(json.contains("\"skipped_large\""), "{json}");
+    assert!(saved_of(&json, "notes.txt") > 0, "{json}");
+    assert_eq!(saved_of(&json, "noise.bin"), 0, "{json}");
+    Ok(())
+}
+
+#[test]
+fn scan_html_writes_a_report_and_not_an_archive() -> Result<()> {
+    let temp = tempdir()?;
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("notes.txt"), sample_text())?;
+    let report = temp.path().join("scan.html");
+
+    let human = rzc()
+        .arg("scan")
+        .arg(&dir)
+        .args(["--html"])
+        .arg(&report)
+        .assert()
+        .success();
+    let human = String::from_utf8(human.get_output().stdout.clone()).unwrap();
+    assert!(human.contains("saved"), "{human}");
+    assert!(human.contains("skipped"), "{human}");
+    let page = fs::read_to_string(&report)?;
+    assert!(page.contains("notes.txt"), "{page}");
+    assert!(page.contains("saved"), "{page}");
+    assert!(!dir.join("notes.txt.rzst").exists());
+    assert!(
+        fs::read_dir(temp.path())?.all(|entry| {
+            entry
+                .expect("dir entry")
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "rzst")
+        }),
+        "scan --html must not write an archive"
+    );
+
+    rzc()
+        .arg("scan")
+        .arg(&dir)
+        .args(["--html"])
+        .arg(&report)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("use --force to overwrite"));
+
+    rzc()
+        .arg("scan")
+        .arg(&dir)
+        .arg("--force")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--force applies only with --html"));
+
+    let json_out = rzc()
+        .arg("scan")
+        .arg(&dir)
+        .args(["--json", "--force", "--html"])
+        .arg(&report)
+        .assert()
+        .success();
+    let json = String::from_utf8(json_out.get_output().stdout.clone()).unwrap();
+    assert!(json.contains("\"files\""), "{json}");
+    assert!(fs::read_to_string(&report)?.contains("notes.txt"));
     Ok(())
 }

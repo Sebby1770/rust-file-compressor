@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.12.0] — 2026-11-05
+
+### Added
+- **`rzc scan --html FILE`** writes a paper report of measured paths and `saved` bytes. It does not write an archive. An existing report needs `--force`. `--force` without `--html` is refused. `--json` still prints JSON after the file is written.
+
+### Changed
+- Version **0.12.0**
+
+## [0.11.0] — 2026-11-04
+
+### Added
+- **`rzc site`** — open a local website that introduces the compressor, the commands, and the container versions. Default port 8740. Nothing is uploaded.
+
+### Changed
+- The pack browser from `rzc serve` uses the same paper page as the website.
+- Version **0.11.0**
+
+## [0.10.0] — 2026-11-04
+
+### Added
+- **`rzc scan`** — walk a directory and measure zstd level 3 savings for regular files up to 1 MiB. `saved` is 0 when the raw zstd payload is not smaller than the file (that payload size may be larger). Files over 1 MiB are counted as skipped and not read. `--limit` defaults to 100 and caps at 500. `--json` prints `files`, `skipped_large`, and `measured`. Does not write an archive.
+
+### Changed
+- Version **0.10.0**
+
 ## [0.9.0] — 2026-11-04
 
 ### Added
