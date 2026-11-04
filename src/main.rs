@@ -10,18 +10,22 @@ use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use indicatif::{ProgressBar, ProgressStyle};
+use rust_file_compressor::delta::{read_delta_archive, write_delta_archive};
 use rust_file_compressor::dict::{train_dictionary, DEFAULT_MAX_DICT_SIZE};
+use rust_file_compressor::volumes::{join_parts, split_file};
 use rust_file_compressor::{
     append_suffix, archive_tree, bytes_per_second, cat_member, check_seal, compress_bytes_dict,
-    compress_dir_recursive_ex, compress_file_dry_run, compress_file_opts_dict, compress_to_path,
-    decompress_dir_recursive_ex, decompress_file_opts_dict, decompress_reader_dict,
-    decompress_to_path_dict, default_decompressed_path, diff_archives, display_bytes, doctor,
-    grep_archive, inspect_file, is_stdio_path, list_archive, pack_directory_opts, ratio_percent,
-    repack_archive, resolve_threads, seal_archive, unpack_archive_opts, verify_file_dict,
-    ArchiveInfo, DiffResult, DiffStatus, IoStats, ListResult, PackInfo, PackOpts, Preset,
-    UnpackOpts, DEFAULT_GREP_MAX_SIZE, DEFAULT_LEVEL,
+    compress_bytes_smart, compress_dir_recursive_ex, compress_file_dry_run,
+    compress_file_opts_dict, compress_file_smart, compress_to_path, decompress_dir_recursive_ex,
+    decompress_file_opts_dict, decompress_reader_dict, decompress_to_path_dict,
+    default_decompressed_path, diff_archives, display_bytes, doctor, grep_archive, inspect_file,
+    is_stdio_path, list_archive, pack_directory_opts, ratio_percent, repack_archive,
+    resolve_threads, seal_archive, unpack_archive_opts, verify_file_dict, ArchiveInfo, DiffResult,
+    DiffStatus, IoStats, ListResult, PackInfo, PackOpts, Preset, UnpackOpts, DEFAULT_GREP_MAX_SIZE,
+    DEFAULT_LEVEL,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
 #[command(
@@ -98,6 +102,10 @@ enum Commands {
         /// Path to a trained zstd dictionary (see `rzc dict train`).
         #[arg(long, value_name = "FILE")]
         dictionary: Option<PathBuf>,
+
+        /// Store the file uncompressed when zstd does not shrink it.
+        #[arg(long)]
+        smart: bool,
     },
 
     /// Decompress a .rzst file (or directory with --recursive).
@@ -355,6 +363,110 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Print the SHA-256 of a file, or of the bytes stored inside a `.rzst` archive.
+    Hash {
+        /// File to hash. With `--decode`, this is a `.rzst` archive.
+        input: PathBuf,
+
+        /// Hash the decompressed payload instead of the file bytes on disk.
+        #[arg(long)]
+        decode: bool,
+
+        /// Dictionary the archive was compressed with, when `--decode` needs one.
+        #[arg(long, value_name = "FILE")]
+        dictionary: Option<PathBuf>,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Split a file into numbered parts without recompressing it.
+    Split {
+        /// File to split.
+        input: PathBuf,
+
+        /// Maximum payload bytes per part. Accepts a trailing K, M, or G.
+        #[arg(long, value_parser = parse_byte_size, default_value = "1M")]
+        size: u64,
+
+        /// Directory that receives the `.partNNN` files.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Overwrite existing part files.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Join parts created by `rzc split`.
+    Join {
+        /// A directory of parts, or one `.partNNN` file from the set.
+        input: PathBuf,
+
+        /// Restored output path.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Overwrite an existing output file.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Write a compressed delta that reconstructs `new` from `old`.
+    Delta {
+        /// Base file.
+        old: PathBuf,
+
+        /// Target file.
+        new: PathBuf,
+
+        /// Output delta archive (`.rzst`).
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// zstd level for the delta stream.
+        #[arg(short, long, default_value_t = 12, value_parser = clap::value_parser!(i32).range(1..=22))]
+        level: i32,
+
+        /// Overwrite an existing delta archive.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Apply a delta archive to a base file.
+    Patch {
+        /// Base file the delta was built from.
+        old: PathBuf,
+
+        /// Delta archive from `rzc delta`.
+        patch: PathBuf,
+
+        /// Restored target path.
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Overwrite an existing output file.
+        #[arg(long)]
+        force: bool,
+
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -429,6 +541,7 @@ fn main() -> Result<()> {
             excludes,
             force,
             dictionary,
+            smart,
         } => {
             let level = resolve_level(level, preset);
             let threads = resolve_threads(threads);
@@ -444,6 +557,7 @@ fn main() -> Result<()> {
                 dict.as_deref(),
                 force,
                 quiet,
+                smart,
             )?;
         }
         Commands::Decompress {
@@ -583,8 +697,210 @@ fn main() -> Result<()> {
             json,
             quiet,
         )?,
+        Commands::Hash {
+            input,
+            decode,
+            dictionary,
+            json,
+        } => {
+            let dict = load_dictionary(dictionary.as_deref())?;
+            run_hash(&input, decode, dict.as_deref(), json, quiet)?;
+        }
+        Commands::Split {
+            input,
+            size,
+            output,
+            force,
+            json,
+        } => run_split(&input, size, &output, force, quiet, json)?,
+        Commands::Join {
+            input,
+            output,
+            force,
+            json,
+        } => run_join(&input, &output, force, quiet, json)?,
+        Commands::Delta {
+            old,
+            new,
+            output,
+            level,
+            force,
+            json,
+        } => run_delta(&old, &new, &output, level, force, quiet, json)?,
+        Commands::Patch {
+            old,
+            patch,
+            output,
+            force,
+            json,
+        } => run_patch(&old, &patch, &output, force, quiet, json)?,
     }
 
+    Ok(())
+}
+
+fn parse_byte_size(raw: &str) -> std::result::Result<u64, String> {
+    let trimmed = raw.trim();
+    let without_bytes = trimmed
+        .strip_suffix('B')
+        .or_else(|| trimmed.strip_suffix('b'))
+        .unwrap_or(trimmed);
+    let (number, multiplier) = match without_bytes.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&without_bytes[..without_bytes.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&without_bytes[..without_bytes.len() - 1], 1024 * 1024),
+        Some(b'g' | b'G') => (
+            &without_bytes[..without_bytes.len() - 1],
+            1024 * 1024 * 1024,
+        ),
+        _ => (without_bytes, 1),
+    };
+    let value: u64 = number
+        .parse()
+        .map_err(|_| format!("invalid size '{raw}' (examples: 4096, 64K, 1M)"))?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("size '{raw}' overflows"))
+}
+
+fn run_split(
+    input: &Path,
+    size: u64,
+    output: &Path,
+    force: bool,
+    quiet: bool,
+    json: bool,
+) -> Result<()> {
+    let _ = quiet;
+    let stats = split_file(input, size, output, force)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&stats).context("encoding split json")?
+        );
+    } else {
+        println!(
+            "Split {} into {} part(s) of up to {} in {}",
+            display_bytes(stats.total_bytes),
+            stats.parts,
+            display_bytes(stats.part_size),
+            stats.output_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_join(input: &Path, output: &Path, force: bool, quiet: bool, json: bool) -> Result<()> {
+    let _ = quiet;
+    let stats = join_parts(input, output, force)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&stats).context("encoding join json")?
+        );
+    } else {
+        println!(
+            "Joined {} part(s), {} -> {}",
+            stats.parts,
+            display_bytes(stats.total_bytes),
+            stats.output_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn refuse_overwrite(output: &Path, force: bool) -> Result<()> {
+    if output.exists() && !force {
+        bail!(
+            "output already exists: {} (use --force to overwrite)",
+            output.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_delta(
+    old: &Path,
+    new: &Path,
+    output: &Path,
+    level: i32,
+    force: bool,
+    quiet: bool,
+    json: bool,
+) -> Result<()> {
+    let _ = quiet;
+    refuse_overwrite(output, force)?;
+    let old_bytes = fs::read(old).with_context(|| format!("reading {}", old.display()))?;
+    let new_bytes = fs::read(new).with_context(|| format!("reading {}", new.display()))?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    let file = File::create(output).with_context(|| format!("creating {}", output.display()))?;
+    write_delta_archive(&old_bytes, &new_bytes, file, level)?;
+    let written = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "old": old.display().to_string(),
+                "new": new.display().to_string(),
+                "output": output.display().to_string(),
+                "bytes": written,
+            })
+        );
+    } else {
+        println!(
+            "Delta {} -> {} written to {} ({})",
+            old.display(),
+            new.display(),
+            output.display(),
+            display_bytes(written)
+        );
+    }
+    Ok(())
+}
+
+fn run_patch(
+    old: &Path,
+    patch: &Path,
+    output: &Path,
+    force: bool,
+    quiet: bool,
+    json: bool,
+) -> Result<()> {
+    let _ = quiet;
+    refuse_overwrite(output, force)?;
+    let old_bytes = fs::read(old).with_context(|| format!("reading {}", old.display()))?;
+    let patch_file = File::open(patch).with_context(|| format!("reading {}", patch.display()))?;
+    let restored = read_delta_archive(&old_bytes, patch_file)?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    fs::write(output, &restored).with_context(|| format!("writing {}", output.display()))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "old": old.display().to_string(),
+                "patch": patch.display().to_string(),
+                "output": output.display().to_string(),
+                "bytes": restored.len(),
+            })
+        );
+    } else {
+        println!(
+            "Patched {} with {} -> {} ({})",
+            old.display(),
+            patch.display(),
+            output.display(),
+            display_bytes(restored.len() as u64)
+        );
+    }
     Ok(())
 }
 
@@ -610,8 +926,12 @@ fn run_compress(
     dictionary: Option<&[u8]>,
     force: bool,
     quiet: bool,
+    smart: bool,
 ) -> Result<()> {
     let _ = quiet;
+    if smart && dictionary.is_some() {
+        bail!("--smart cannot be combined with --dictionary");
+    }
     if dictionary.is_some() && (recursive || dry_run) {
         bail!("--dictionary is not supported with --recursive or --dry-run");
     }
@@ -628,7 +948,8 @@ fn run_compress(
         if output.is_some() {
             bail!("--output is not supported with --recursive (writes sibling .rzst files)");
         }
-        let results = compress_dir_recursive_ex(input, level, threads, excludes, dry_run, None)?;
+        let results =
+            compress_dir_recursive_ex(input, level, threads, excludes, dry_run, smart, None)?;
         if results.is_empty() {
             println!("No files compressed under {}", input.display());
         } else {
@@ -655,7 +976,12 @@ fn run_compress(
                 .read_to_end(&mut data)
                 .context("reading stdin")?;
             let mut sink = rust_file_compressor::CountingSink::default();
-            compress_bytes_dict(&data, &mut sink, level, threads, None, None)?;
+            let stored = if smart {
+                compress_bytes_smart(&data, &mut sink, level, threads)?
+            } else {
+                compress_bytes_dict(&data, &mut sink, level, threads, None, None)?;
+                false
+            };
             println!("Dry-run (stdin)");
             println!(
                 "Input:  {} ({})",
@@ -671,6 +997,33 @@ fn run_compress(
                 "Ratio:  {:.2}%",
                 ratio_percent(sink.bytes, data.len() as u64)
             );
+            if stored {
+                println!("Smart store: zstd would not shrink this file");
+            }
+            return Ok(());
+        }
+        if smart {
+            let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+            let mut sink = rust_file_compressor::CountingSink::default();
+            let stored = compress_bytes_smart(&data, &mut sink, level, threads)?;
+            println!("Dry-run: {}", input.display());
+            println!(
+                "Input:  {} ({})",
+                data.len(),
+                display_bytes(data.len() as u64)
+            );
+            println!(
+                "Est. output: {} ({})",
+                sink.bytes,
+                display_bytes(sink.bytes)
+            );
+            println!(
+                "Ratio:  {:.2}%",
+                ratio_percent(sink.bytes, data.len() as u64)
+            );
+            if stored {
+                println!("Smart store: zstd would not shrink this file");
+            }
             return Ok(());
         }
         let dry = compress_file_dry_run(input, level, threads)?;
@@ -693,14 +1046,14 @@ fn run_compress(
     let in_is_stdio = is_stdio_path(input);
 
     if in_is_stdio && output.is_none() {
-        compress_stdio_to_stdio(level, threads)?;
+        compress_stdio_to_stdio(level, threads, smart)?;
         return Ok(());
     }
 
     if in_is_stdio {
         let output = output.expect("checked above");
         if is_stdio_path(output) {
-            compress_stdio_to_stdio(level, threads)?;
+            compress_stdio_to_stdio(level, threads, smart)?;
         } else {
             if output.exists() && !force {
                 bail!(
@@ -708,7 +1061,37 @@ fn run_compress(
                     output.display()
                 );
             }
-            let stats = compress_to_path(io::stdin().lock(), output, level, threads, None)?;
+            let stats = if smart {
+                let mut data = Vec::new();
+                io::stdin()
+                    .lock()
+                    .read_to_end(&mut data)
+                    .context("reading stdin")?;
+                if let Some(parent) = output.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)
+                            .with_context(|| format!("creating {}", parent.display()))?;
+                    }
+                }
+                let file = File::create(output)
+                    .with_context(|| format!("creating {}", output.display()))?;
+                let stored = compress_bytes_smart(&data, file, level, threads)?;
+                if stored {
+                    println!(
+                        "Smart store: zstd did not shrink this file, so it was stored uncompressed (v4)"
+                    );
+                }
+                let output_bytes = fs::metadata(output)
+                    .with_context(|| format!("reading metadata for {}", output.display()))?
+                    .len();
+                IoStats {
+                    input_bytes: data.len() as u64,
+                    output_bytes,
+                    output_path: output.to_path_buf(),
+                }
+            } else {
+                compress_to_path(io::stdin().lock(), output, level, threads, None)?
+            };
             print_compress_stats(&stats, Duration::ZERO, false);
         }
         return Ok(());
@@ -718,7 +1101,16 @@ fn run_compress(
         let data = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
         let start = Instant::now();
         let mut stdout = io::stdout().lock();
-        compress_bytes_dict(&data, &mut stdout, level, threads, dictionary, None)?;
+        if smart {
+            let stored = compress_bytes_smart(&data, &mut stdout, level, threads)?;
+            if stored {
+                eprintln!(
+                    "Smart store: zstd did not shrink this file, so it was stored uncompressed (v4)"
+                );
+            }
+        } else {
+            compress_bytes_dict(&data, &mut stdout, level, threads, dictionary, None)?;
+        }
         stdout.flush()?;
         eprintln!(
             "Compressed {} -> stdout in {:.3}s",
@@ -750,15 +1142,25 @@ fn run_compress(
         .map(|f| f as &rust_file_compressor::ProgressFn<'_>);
 
     let start = Instant::now();
-    let stats = compress_file_opts_dict(
-        input,
-        &output_path,
-        level,
-        threads,
-        force,
-        dictionary,
-        progress_ref,
-    )?;
+    let stats = if smart {
+        let outcome = compress_file_smart(input, &output_path, level, threads, force)?;
+        if outcome.stored {
+            println!(
+                "Smart store: zstd did not shrink this file, so it was stored uncompressed (v4)"
+            );
+        }
+        outcome.stats
+    } else {
+        compress_file_opts_dict(
+            input,
+            &output_path,
+            level,
+            threads,
+            force,
+            dictionary,
+            progress_ref,
+        )?
+    };
     let elapsed = start.elapsed();
     if let Some(bar) = pb {
         bar.finish_and_clear();
@@ -834,14 +1236,23 @@ fn print_ratio_table(results: &[IoStats]) {
     );
 }
 
-fn compress_stdio_to_stdio(level: i32, threads: u32) -> Result<()> {
+fn compress_stdio_to_stdio(level: i32, threads: u32, smart: bool) -> Result<()> {
     let mut data = Vec::new();
     io::stdin()
         .lock()
         .read_to_end(&mut data)
         .context("reading stdin")?;
     let mut stdout = io::stdout().lock();
-    compress_bytes_dict(&data, &mut stdout, level, threads, None, None)?;
+    if smart {
+        let stored = compress_bytes_smart(&data, &mut stdout, level, threads)?;
+        if stored {
+            eprintln!(
+                "Smart store: zstd did not shrink this file, so it was stored uncompressed (v4)"
+            );
+        }
+    } else {
+        compress_bytes_dict(&data, &mut stdout, level, threads, None, None)?;
+    }
     stdout.flush()?;
     eprintln!(
         "Compressed {} from stdin -> stdout",
@@ -1267,6 +1678,78 @@ fn truncate_display(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+struct HashWriter {
+    hasher: Sha256,
+}
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn run_hash(
+    input: &Path,
+    decode: bool,
+    dictionary: Option<&[u8]>,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    let _ = quiet;
+    if !decode && dictionary.is_some() {
+        bail!("--dictionary applies only with --decode");
+    }
+    let (digest, bytes) = if decode {
+        let file = File::open(input)
+            .with_context(|| format!("opening {} for hashing", input.display()))?;
+        let mut writer = HashWriter {
+            hasher: Sha256::new(),
+        };
+        let bytes = decompress_reader_dict(file, &mut writer, dictionary, None)?;
+        (hex::encode(writer.hasher.finalize()), bytes)
+    } else {
+        hash_stored_file(input)?
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "path": input.display().to_string(),
+                "sha256": digest,
+                "bytes": bytes,
+                "decoded": decode,
+            })
+        );
+    } else {
+        let kind = if decode { "decoded" } else { "stored" };
+        println!("{digest}  {} ({kind} {bytes} bytes)", input.display());
+    }
+    Ok(())
+}
+
+fn hash_stored_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        total += read as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 fn run_verify(input: &Path, dictionary: Option<&[u8]>, quiet: bool) -> Result<()> {

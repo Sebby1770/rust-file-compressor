@@ -2,7 +2,7 @@
 
 `rzc` is a fast Rust command-line compressor. It stores data in a compact `.rzst` container and uses [zstd](https://facebook.github.io/zstd/) to beat classic `zip -9` on both speed and compression ratio for text-heavy inputs.
 
-**Version:** 0.6.0
+**Version:** 0.9.0
 
 ## Features
 
@@ -25,6 +25,10 @@
 - **Progress bars** — via `indicatif` on large files and multi-file packs when stderr is a TTY
 - **Shell completions** — `rzc completions bash|zsh|fish|…`
 - **Benchmark** — compare against `zip -9` (`--json` supported)
+- **Smart store** — `compress --smart` keeps a v2 zstd container when it shrinks the file, and writes a v4 stored container when it does not
+- **Delta / patch** — `delta` writes a compressed patch from an old file to a new one; `patch` rebuilds the new file. Decompressing the patch alone yields the instruction stream, not the new file
+- **Split / join** — `split` cuts a file into checksummed `.partNNN` pieces; `join` restores the exact bytes, including an `.rzst` archive
+- **`hash`** — SHA-256 of a file, or of the decompressed payload with `--decode` (optional `--json`)
 - **`doctor`** — self-test zstd + container roundtrips
 - **Multi-threaded zstd** — worker threads auto-selected (capped at 8 by default)
 
@@ -62,7 +66,10 @@ rzc compress large.txt --preset max
 rzc compress large.txt --dry-run
 rzc compress data/ --recursive
 rzc compress data/ -r --exclude 'target' --exclude '*.git*'
+rzc compress random.bin --smart
 ```
+
+`--smart` cannot be combined with `--dictionary`. Files that shrink stay on container v2, so older `rzc` builds can still read them. Files that do not shrink are stored uncompressed as v4.
 
 Recursive compress prints a **ratio table** (per file + TOTAL) and compresses independent files in parallel across cores.
 
@@ -155,6 +162,18 @@ cat report.txt | rzc compress - | rzc decompress - > report.out.txt
 
 Stdin is fully buffered into memory so the v2 header can record size and SHA-256 before the zstd frame.
 
+### Split, join, delta, and patch
+
+```sh
+rzc split movie.mp4 --size 8M -o parts/ --json
+rzc join parts/ -o movie.mp4
+
+rzc delta old.txt new.txt -o change.rzst
+rzc patch old.txt change.rzst -o restored.txt
+```
+
+`split` does not recompress. Each part carries the SHA-256 of the whole file, and `join` checks it. A delta covers at most 32 MiB on each side. `rzc decompress change.rzst` prints the delta instructions, not `new.txt`.
+
 ### Benchmark against `zip -9`
 
 ```sh
@@ -177,14 +196,16 @@ rzc bench large.txt --json
 | `--exclude GLOB` | compress `-r`, pack | Skip matching paths (repeatable) |
 | `--newer-than DAYS` | pack | Only files modified in the last N days |
 | `--dry-run` | compress | Estimate size without writing |
-| `--dictionary FILE` | compress, decompress, verify | Trained zstd dictionary to use |
+| `--dictionary FILE` | compress, decompress, verify, hash | Trained zstd dictionary to use |
 | `--max-size N` | dict train | Maximum dictionary size in bytes (default 112640) |
 | `--force` | compress, pack, unpack | Overwrite existing outputs |
 | `--skip-existing` | decompress, unpack | Do not overwrite existing files |
 | `--only PATH` | unpack | Extract a single member |
 | `--strip-components N` | unpack | Strip N leading path components |
-| `--json` | info, list, pack, unpack, diff, bench, doctor | Machine-readable output |
+| `--json` | info, list, pack, unpack, diff, bench, doctor, hash, split, join, delta, patch | Machine-readable output |
 | `--keep-artifacts` | bench | Keep temporary `.rzst` / `.zip` files |
+| `--smart` | compress | Store uncompressed (v4) when zstd does not shrink the file |
+| `--size` | split | Maximum payload per part (`64`, `64K`, `1M`, `1G`) |
 
 ## Container format
 
@@ -232,7 +253,30 @@ Offset  Size  Field
 17      …     zstd frame
 ```
 
-On decompress, size is always checked. For v2/v3, the SHA-256 of the restored payload must match; a mismatch fails with a clear error.
+On decompress, size is always checked. For v2/v3/v4, the SHA-256 of the restored payload must match; a mismatch fails with a clear error.
+
+### Version 4 (single-file store)
+
+Written only by `compress --smart` when a zstd frame would be larger than the original bytes.
+
+```text
+Offset  Size  Field
+0       4     Magic "RZC1"
+4       1     Version = 4
+5       4     Compression level (little-endian i32)
+9       8     Original file size (little-endian u64)
+17      32    SHA-256 of original payload
+49      1     Method (0 = zstd, 1 = store)
+50      …     Payload (raw bytes when method = 1)
+```
+
+### Volume parts (`RZCP`)
+
+`split` writes `{filename}.part000`, `.part001`, and so on. Each part is the magic `RZCP`, a version byte, the part index, the part count, the payload length, the SHA-256 of the whole file, then the payload. `join` accepts the directory or any one part file.
+
+### Delta blobs (`RZD1`)
+
+`delta` wraps an `RZD1` instruction stream in a normal v2 container. The stream records the new file length, both SHA-256 checksums, and a list of literal and copy operations. `patch` checks the base file's checksum before writing the restored bytes.
 
 ## Library usage
 

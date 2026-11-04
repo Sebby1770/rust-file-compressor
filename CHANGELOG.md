@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.9.0] — 2026-11-04
+
+### Added
+- **`rzc hash`** prints the SHA-256 of a file. `--decode` hashes the decompressed payload of a `.rzst` archive instead of the container bytes, and accepts `--dictionary` when the archive needs one. `--json` prints the path, digest, byte count, and whether the payload was decoded.
+
+### Changed
+- Version **0.9.0**
+
+## [0.8.0] — 2026-11-04
+
+### Added
+- `--json` on `split`, `join`, `delta`, and `patch`. Split and join print their stats structs. Delta and patch print the paths and the byte count.
+
+### Changed
+- Version **0.8.0**
+
+## [0.7.0] — 2026-11-04
+
+### Added
+- **Smart store** — `rzc compress --smart` writes a normal v2 zstd container when compression shrinks the file, and a v4 stored container when it does not. v4 adds one method byte (`0` zstd, `1` store) after the checksum. `--smart` cannot be combined with `--dictionary`.
+- **`rzc delta` / `rzc patch`** — build and apply a compressed delta between two files (32 MiB limit each side). The delta is an `RZD1` instruction stream inside a v2 container, so `decompress` yields the instructions, not the new file. `patch` rejects a base file whose SHA-256 does not match.
+- **`rzc split` / `rzc join`** — split a file into checksummed `RZCP` parts (`--size` accepts `K`/`M`/`G`) and join them back, including an `.rzst` archive.
+
+### Changed
+- Version **0.7.0**
+- Single-file v2 and pack v3 formats remain fully compatible. v4 is an extra container that older builds do not read.
+
 ## [0.6.0] — 2026-07-22
 
 ### Added

@@ -4,7 +4,9 @@
 //! integrity checking (SHA-256), multi-file pack archives (format v3),
 //! and helpers for CLI tooling.
 
+pub mod delta;
 pub mod dict;
+pub mod volumes;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,6 +35,15 @@ pub const VERSION_V1: u8 = 1;
 
 /// Multi-file pack archive version.
 pub const VERSION_V3: u8 = 3;
+
+/// Single-file container that records a storage method (zstd or stored).
+pub const VERSION_V4: u8 = 4;
+
+/// v4 payload is a zstd frame.
+pub const METHOD_ZSTD: u8 = 0;
+
+/// v4 payload is the original bytes, used when compression does not shrink them.
+pub const METHOD_STORE: u8 = 1;
 
 /// Length of the SHA-256 digest stored in v2/v3.
 pub const HASH_LEN: usize = 32;
@@ -84,18 +95,23 @@ pub struct Header {
     /// SHA-256 of the original payload when `version >= 2`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<[u8; HASH_LEN]>,
+    /// Storage method for version 4. `None` on v1/v2/v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<u8>,
 }
 
 impl Header {
     /// Byte length of this header on disk.
     pub fn encoded_len(&self) -> usize {
-        // magic(4) + version(1) + level(4) + original_len(8) [+ hash(32)]
-        let base = 4 + 1 + 4 + 8;
+        // magic(4) + version(1) + level(4) + original_len(8) [+ hash(32)] [+ method(1)]
+        let mut len = 4 + 1 + 4 + 8;
         if self.checksum.is_some() {
-            base + HASH_LEN
-        } else {
-            base
+            len += HASH_LEN;
         }
+        if self.version == VERSION_V4 {
+            len += 1;
+        }
+        len
     }
 
     /// Whether this header carries a SHA-256 checksum.
@@ -379,6 +395,17 @@ pub fn write_header(mut writer: impl Write, header: &Header) -> Result<()> {
     } else if header.version >= VERSION && header.version != VERSION_V3 {
         bail!("version {} requires a checksum", header.version);
     }
+    if header.version == VERSION_V4 {
+        let method = header
+            .method
+            .context("version 4 header requires a storage method")?;
+        if method != METHOD_ZSTD && method != METHOD_STORE {
+            bail!("unsupported storage method {method}");
+        }
+        writer.write_all(&[method])?;
+    } else if header.method.is_some() {
+        bail!("storage method is only valid on container version 4");
+    }
     Ok(())
 }
 
@@ -396,6 +423,7 @@ pub fn write_header_v2(
             level,
             original_len,
             checksum: Some(checksum),
+            method: None,
         },
     )
 }
@@ -421,9 +449,9 @@ pub fn read_header(mut reader: impl Read) -> Result<Header> {
     if version == VERSION_V3 {
         bail!("this is a multi-file pack archive (v3); use list/unpack instead of single-file decompress");
     }
-    if version != VERSION_V1 && version != VERSION {
+    if version != VERSION_V1 && version != VERSION && version != VERSION_V4 {
         bail!(
-            "unsupported container version {version}; supported versions are {VERSION_V1}, {VERSION}, and {VERSION_V3}"
+            "unsupported container version {version}; supported versions are {VERSION_V1}, {VERSION}, {VERSION_V3}, and {VERSION_V4}"
         );
     }
 
@@ -447,11 +475,25 @@ pub fn read_header(mut reader: impl Read) -> Result<Header> {
         None
     };
 
+    let method = if version == VERSION_V4 {
+        let mut byte = [0_u8; 1];
+        reader
+            .read_exact(&mut byte)
+            .context("reading storage method")?;
+        if byte[0] != METHOD_ZSTD && byte[0] != METHOD_STORE {
+            bail!("unsupported storage method {}", byte[0]);
+        }
+        Some(byte[0])
+    } else {
+        None
+    };
+
     Ok(Header {
         version,
         level: i32::from_le_bytes(level),
         original_len: u64::from_le_bytes(original_len),
         checksum,
+        method,
     })
 }
 
@@ -539,6 +581,78 @@ pub fn compress_bytes_dict(
     let mut writer = encoder.finish().context("finishing zstd frame")?;
     writer.flush().context("flushing compressed output")?;
     Ok(original_len)
+}
+
+/// Compress, but store the original bytes in a v4 container when zstd does not shrink them.
+///
+/// Returns `true` when the payload was stored uncompressed.
+pub fn compress_bytes_smart(
+    data: &[u8],
+    mut writer: impl Write,
+    level: i32,
+    threads: u32,
+) -> Result<bool> {
+    let mut zstd_buf = Vec::new();
+    compress_bytes(data, &mut zstd_buf, level, threads, None)?;
+    let stored_len = (4 + 1 + 4 + 8 + HASH_LEN + 1) as u64 + data.len() as u64;
+    if (zstd_buf.len() as u64) < stored_len {
+        writer
+            .write_all(&zstd_buf)
+            .context("writing compressed container")?;
+        return Ok(false);
+    }
+
+    write_header(
+        &mut writer,
+        &Header {
+            version: VERSION_V4,
+            level,
+            original_len: data.len() as u64,
+            checksum: Some(sha256(data)),
+            method: Some(METHOD_STORE),
+        },
+    )?;
+    writer.write_all(data).context("writing stored payload")?;
+    writer.flush().context("flushing stored container")?;
+    Ok(true)
+}
+
+/// Result of compressing one file, including whether smart mode stored it raw.
+pub struct CompressOutcome {
+    pub stats: IoStats,
+    pub stored: bool,
+}
+
+/// Compress a file, storing it uncompressed when that is smaller.
+pub fn compress_file_smart(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    force: bool,
+) -> Result<CompressOutcome> {
+    if output.exists() && !force {
+        bail!(
+            "output already exists: {} (use --force to overwrite)",
+            output.display()
+        );
+    }
+    let data = fs::read(input).with_context(|| format!("reading input {}", input.display()))?;
+    ensure_parent_dir(output)?;
+    let file =
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?;
+    let stored = compress_bytes_smart(&data, BufWriter::new(file), level, threads)?;
+    let output_bytes = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+    Ok(CompressOutcome {
+        stored,
+        stats: IoStats {
+            input_bytes: data.len() as u64,
+            output_bytes,
+            output_path: output.to_path_buf(),
+        },
+    })
 }
 
 /// Compress payload bytes with zstd only (no RZC header). Used by pack members.
@@ -769,6 +883,27 @@ pub fn decompress_reader_dict(
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<u64> {
     let header = read_header(&mut reader)?;
+    if header.method == Some(METHOD_STORE) {
+        let payload = read_declared(&mut reader, header.original_len, "stored payload")?;
+        if let Some(expected) = header.checksum {
+            let actual = sha256(&payload);
+            if actual != expected {
+                bail!(
+                    "checksum mismatch: expected {}, got {}",
+                    hex::encode(expected),
+                    hex::encode(actual)
+                );
+            }
+        }
+        writer
+            .write_all(&payload)
+            .context("writing stored payload")?;
+        writer.flush().context("flushing decompressed output")?;
+        if let Some(cb) = progress {
+            cb(payload.len() as u64, header.original_len);
+        }
+        return Ok(payload.len() as u64);
+    }
     let mut decoder = match dictionary {
         Some(dict) => zstd::stream::Decoder::with_dictionary(BufReader::new(reader), dict)
             .context("creating zstd decoder with dictionary")?,
@@ -1768,7 +1903,7 @@ pub fn compress_dir_recursive(
     threads: u32,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<Vec<IoStats>> {
-    compress_dir_recursive_ex(dir, level, threads, &[], false, progress)
+    compress_dir_recursive_ex(dir, level, threads, &[], false, false, progress)
 }
 
 /// Recursive compress with exclude globs and optional dry-run.
@@ -1781,6 +1916,7 @@ pub fn compress_dir_recursive_ex(
     threads: u32,
     excludes: &[String],
     dry_run: bool,
+    smart: bool,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<Vec<IoStats>> {
     if !dir.is_dir() {
@@ -1833,12 +1969,20 @@ pub fn compress_dir_recursive_ex(
         .par_iter()
         .map(|(path, output)| -> Result<IoStats> {
             if dry_run {
-                let dry = compress_file_dry_run(path, level, threads)?;
+                let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let mut sink = CountingSink::default();
+                if smart {
+                    compress_bytes_smart(&data, &mut sink, level, threads)?;
+                } else {
+                    compress_bytes(&data, &mut sink, level, threads, None)?;
+                }
                 Ok(IoStats {
-                    input_bytes: dry.input_bytes,
-                    output_bytes: dry.estimated_compressed_bytes,
+                    input_bytes: data.len() as u64,
+                    output_bytes: sink.bytes,
                     output_path: output.clone(),
                 })
+            } else if smart {
+                Ok(compress_file_smart(path, output, level, 1, true)?.stats)
             } else {
                 compress_file(path, output, level, 1, None)
             }
@@ -2540,6 +2684,7 @@ mod tests {
                 level: 3,
                 original_len: text.len() as u64,
                 checksum: None,
+                method: None,
             },
         )?;
         let mut encoder = zstd::stream::Encoder::new(&mut container, 3)?;
@@ -2694,6 +2839,26 @@ mod tests {
     }
 
     #[test]
+    fn smart_store_keeps_incompressible_bytes_and_still_round_trips() -> Result<()> {
+        let mut random = Vec::with_capacity(8192);
+        for i in 0..256_u32 {
+            random.extend_from_slice(&sha256(&i.to_le_bytes()));
+        }
+        let mut stored_container = Vec::new();
+        assert!(compress_bytes_smart(&random, &mut stored_container, 3, 1)?);
+        assert_eq!(stored_container[4], VERSION_V4);
+        let mut restored = Vec::new();
+        decompress_reader(Cursor::new(&stored_container), &mut restored, None)?;
+        assert_eq!(restored, random);
+
+        let text = b"smart compression still wins on repetition ".repeat(400);
+        let mut compressed = Vec::new();
+        assert!(!compress_bytes_smart(&text, &mut compressed, 3, 1)?);
+        assert_eq!(compressed[4], VERSION);
+        Ok(())
+    }
+
+    #[test]
     fn size_mismatch_fails() -> Result<()> {
         let text = b"short";
         let mut container = Vec::new();
@@ -2704,6 +2869,7 @@ mod tests {
                 level: 3,
                 original_len: 999,
                 checksum: None,
+                method: None,
             },
         )?;
         let mut encoder = zstd::stream::Encoder::new(&mut container, 3)?;
@@ -2789,7 +2955,7 @@ mod tests {
         fs::write(root.join("a.txt"), b"aaaa")?;
         fs::write(root.join("target/skip.bin"), b"bbbb")?;
 
-        let stats = compress_dir_recursive_ex(&root, 3, 1, &["target".into()], false, None)?;
+        let stats = compress_dir_recursive_ex(&root, 3, 1, &["target".into()], false, false, None)?;
         assert_eq!(stats.len(), 1);
         assert!(root.join("a.txt.rzst").is_file());
         assert!(!root.join("target/skip.bin.rzst").exists());
