@@ -2,7 +2,7 @@
 
 `rzc` is a fast Rust command-line compressor. It stores data in a compact `.rzst` container and uses [zstd](https://facebook.github.io/zstd/) to beat classic `zip -9` on both speed and compression ratio for text-heavy inputs.
 
-**Version:** 0.7.0
+**Version:** 0.8.0
 
 ## Features
 
@@ -11,6 +11,10 @@
 - **Multi-file pack archives (v3)** — `pack` / `unpack` directory trees into one `.rzst`
 - **Streaming pack (v4)** — append-friendly members, optional mtime/mode, `pack --streaming`
 - **Authenticated encryption (v5)** — AES-256-GCM of a v2 container, Argon2id KDF
+- **Smart store (v6)** — `compress --smart` stores the original bytes when zstd does not shrink them
+- **Deltas** — `delta` / `patch` rebuild a file from a base plus a compressed instruction stream
+- **Split / join** — checksummed `RZCP` parts for moving a large file, including an `.rzst` archive
+- **Content hash** — `hash` prints SHA-256 of a file, or of the decoded payload with `--decode`
 - **zstd dictionaries** — `dict train` builds a dictionary from a corpus of similar files; `--dictionary` uses it on compress/decompress for far better ratios on many small files
 - **Parallel directory mode** — recursive compress fans out across cores with [rayon](https://docs.rs/rayon)
 - **Selective unpack** — `--only path` and `--strip-components N`
@@ -68,6 +72,18 @@ rzc serve bundle.rzst --port 8733
 export RZC_PASSWORD='…'
 rzc compress secret.txt -o secret.rzst --password-env RZC_PASSWORD
 rzc decompress secret.rzst -o secret.txt --password-env RZC_PASSWORD
+```
+
+### Smart store, delta, split, and hash (0.8)
+
+```sh
+rzc compress noise.bin --smart -o noise.rzst
+rzc delta old.txt new.txt -o change.rzst
+rzc patch old.txt change.rzst -o new.txt
+rzc split bundle.rzst --size 1M -o parts/
+rzc join parts/ -o bundle.rzst
+rzc hash notes.txt
+rzc hash --decode notes.txt.rzst
 ```
 
 ## Usage
@@ -246,7 +262,10 @@ rzc bench large.txt --json
 | `--newer-than DAYS` | pack | Only files modified in the last N days |
 | `--streaming` | pack, merge, update | Write format v4 |
 | `--dry-run` | compress | Estimate size without writing |
-| `--dictionary FILE` | compress, decompress, verify | Trained zstd dictionary to use |
+| `--dictionary FILE` | compress, decompress, verify, hash | Trained zstd dictionary to use |
+| `--smart` | compress | Store the file raw when zstd does not shrink it (v6) |
+| `--size` | split | Part size (`1K`, `1M`, `1G`, optional trailing `B`) |
+| `--decode` | hash | Hash the decompressed payload |
 | `--password-env VAR` | global | Password from environment (v5) |
 | `--password-file FILE` | global | Password from file, first line (v5) |
 | `--progress json` | global | JSON progress lines on stderr |
@@ -257,7 +276,7 @@ rzc bench large.txt --json
 | `--only PATH` | unpack | Extract a single member |
 | `--strip-components N` | unpack | Strip N leading path components |
 | `--blake3` | seal | Write a BLAKE3 sidecar |
-| `--json` | info, list, pack, unpack, diff, bench, doctor | Machine-readable output |
+| `--json` | info, list, pack, unpack, diff, bench, doctor, split, join, delta, patch, hash | Machine-readable output |
 | `--keep-artifacts` | bench | Keep temporary `.rzst` / `.zip` files |
 | `--port` / `--host` | serve | Bind address (default `127.0.0.1:8733`) |
 
@@ -340,6 +359,21 @@ Offset  Size  Field
 ```
 
 Decrypt → standard v2 → decompress as usual.
+
+### Version 6 (single-file store)
+
+Written by `compress --smart` only when a v2 zstd container would be larger than the raw payload plus this header. Compression that still shrinks the file stays version 2.
+
+```text
+Offset  Size  Field
+0       4     Magic "RZC1"
+4       1     Version = 6
+5       4     Compression level (little-endian i32)
+9       8     Original file size (little-endian u64)
+17      32    SHA-256 of original payload
+49      1     Method (`0` zstd frame, `1` stored bytes)
+50      …     payload
+```
 
 ### Version 1 (legacy single-file, read-only)
 

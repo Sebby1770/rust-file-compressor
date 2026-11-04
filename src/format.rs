@@ -1,4 +1,4 @@
-//! On-disk codecs for RZC1 containers: v1/v2 single-file, v3 pack, v4 streaming pack.
+//! On-disk codecs for RZC1 containers: v1/v2 single-file, v3 pack, v4 streaming pack, v6 store.
 
 use std::io::{self, Read, Write};
 
@@ -27,6 +27,17 @@ pub const VERSION_V4: u8 = 4;
 /// Authenticated-encrypted single-file container (AES-256-GCM of a v2 archive).
 pub const VERSION_V5: u8 = 5;
 
+/// Single-file container that can store the payload uncompressed.
+///
+/// v4 is the streaming pack, so the store method lives in v6.
+pub const VERSION_V6: u8 = 6;
+
+/// v6 payload is a zstd frame.
+pub const METHOD_ZSTD: u8 = 0;
+
+/// v6 payload is the original bytes.
+pub const METHOD_STORE: u8 = 1;
+
 /// Length of the SHA-256 digest stored in v2/v3/v4.
 pub const HASH_LEN: usize = 32;
 
@@ -48,17 +59,22 @@ pub struct Header {
     /// SHA-256 of the original payload when `version >= 2`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<[u8; HASH_LEN]>,
+    /// Payload method for v6 (`0` zstd, `1` store). Absent on v1/v2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<u8>,
 }
 
 impl Header {
     /// Byte length of this header on disk.
     pub fn encoded_len(&self) -> usize {
-        let base = 4 + 1 + 4 + 8;
+        let mut len = 4 + 1 + 4 + 8;
         if self.checksum.is_some() {
-            base + HASH_LEN
-        } else {
-            base
+            len += HASH_LEN;
         }
+        if self.method.is_some() {
+            len += 1;
+        }
+        len
     }
 
     /// Whether this header carries a SHA-256 checksum.
@@ -129,8 +145,16 @@ pub fn write_header(mut writer: impl Write, header: &Header) -> Result<()> {
             bail!("checksum present but version is {}", header.version);
         }
         writer.write_all(hash)?;
-    } else if header.version == VERSION {
+    } else if header.version == VERSION || header.version == VERSION_V6 {
         bail!("version {} requires a checksum", header.version);
+    }
+    if let Some(method) = header.method {
+        if header.version != VERSION_V6 {
+            bail!("method byte is only valid on container version {VERSION_V6}");
+        }
+        writer.write_all(&[method])?;
+    } else if header.version == VERSION_V6 {
+        bail!("version {VERSION_V6} requires a method byte");
     }
     Ok(())
 }
@@ -149,6 +173,7 @@ pub fn write_header_v2(
             level,
             original_len,
             checksum: Some(checksum),
+            method: None,
         },
     )
 }
@@ -178,8 +203,8 @@ pub fn read_header(mut reader: impl Read) -> Result<Header> {
     if version == VERSION_V5 {
         bail!("this is an encrypted archive (v5); pass --password-env or --password-file");
     }
-    if version != VERSION_V1 && version != VERSION {
-        bail!("unsupported container version {version}; supported versions are 1–5");
+    if version != VERSION_V1 && version != VERSION && version != VERSION_V6 {
+        bail!("unsupported container version {version}; supported single-file versions are 1, 2, and 6");
     }
 
     let mut level = [0_u8; 4];
@@ -202,11 +227,25 @@ pub fn read_header(mut reader: impl Read) -> Result<Header> {
         None
     };
 
+    let method = if version == VERSION_V6 {
+        let mut method = [0_u8; 1];
+        reader
+            .read_exact(&mut method)
+            .context("reading payload method")?;
+        if method[0] != METHOD_ZSTD && method[0] != METHOD_STORE {
+            bail!("unsupported payload method {}", method[0]);
+        }
+        Some(method[0])
+    } else {
+        None
+    };
+
     Ok(Header {
         version,
         level: i32::from_le_bytes(level),
         original_len: u64::from_le_bytes(original_len),
         checksum,
+        method,
     })
 }
 

@@ -16,8 +16,8 @@ use crate::crypto::{
     encrypt_bytes, inspect_encrypted, maybe_decrypt_container, EncryptParams, EncryptionInfo,
 };
 use crate::format::{
-    annotate_decode_error, peek_version, read_header, write_header_v2, zstd_compress_raw, Header,
-    HASH_LEN, VERSION_V5,
+    annotate_decode_error, peek_version, read_header, write_header, write_header_v2,
+    zstd_compress_raw, Header, HASH_LEN, METHOD_STORE, VERSION_V5, VERSION_V6,
 };
 use crate::progress::{copy_with_progress, ProgressFn};
 use crate::util::{
@@ -415,6 +415,9 @@ pub fn decompress_reader_dict(
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<u64> {
     let header = read_header(&mut reader)?;
+    if header.method == Some(METHOD_STORE) {
+        return copy_stored_payload(&mut reader, &mut writer, &header, progress);
+    }
     let mut decoder = match dictionary {
         Some(dict) => zstd::stream::Decoder::with_dictionary(BufReader::new(reader), dict)
             .context("creating zstd decoder with dictionary")?,
@@ -464,6 +467,112 @@ pub fn decompress_reader_dict(
     }
 
     Ok(written)
+}
+
+/// Copy a v6 stored payload, checking the declared length and SHA-256.
+fn copy_stored_payload(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    header: &Header,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<u64> {
+    let mut hasher = Sha256::new();
+    let total = header.original_len;
+    let mut remaining = total;
+    let mut buf = [0_u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        reader
+            .read_exact(&mut buf[..want])
+            .context("reading stored payload")?;
+        writer
+            .write_all(&buf[..want])
+            .context("writing stored payload")?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+        if let Some(cb) = progress {
+            cb(total - remaining, total);
+        }
+    }
+    writer.flush().context("flushing stored output")?;
+    if let Some(expected) = header.checksum {
+        let actual: [u8; HASH_LEN] = hasher.finalize().into();
+        if actual != expected {
+            bail!(
+                "checksum mismatch: expected {}, got {}",
+                hex::encode(expected),
+                hex::encode(actual)
+            );
+        }
+    }
+    Ok(total)
+}
+
+/// Compress, but store the original bytes in a v6 container when zstd does not shrink them.
+///
+/// Returns `true` when the payload was stored uncompressed. A smaller zstd result stays v2.
+pub fn compress_bytes_smart(
+    data: &[u8],
+    mut writer: impl Write,
+    level: i32,
+    threads: u32,
+) -> Result<bool> {
+    let mut zstd_buf = Vec::new();
+    compress_bytes(data, &mut zstd_buf, level, threads, None)?;
+    let stored_len = (4 + 1 + 4 + 8 + HASH_LEN + 1) as u64 + data.len() as u64;
+    if (zstd_buf.len() as u64) < stored_len {
+        writer
+            .write_all(&zstd_buf)
+            .context("writing compressed container")?;
+        return Ok(false);
+    }
+
+    write_header(
+        &mut writer,
+        &Header {
+            version: VERSION_V6,
+            level,
+            original_len: data.len() as u64,
+            checksum: Some(sha256(data)),
+            method: Some(METHOD_STORE),
+        },
+    )?;
+    writer.write_all(data).context("writing stored payload")?;
+    writer.flush().context("flushing stored container")?;
+    Ok(true)
+}
+
+/// Result of compressing one file, including whether smart mode stored it raw.
+pub struct CompressOutcome {
+    pub stats: IoStats,
+    pub stored: bool,
+}
+
+/// Compress a file, storing it uncompressed when that is smaller.
+pub fn compress_file_smart(
+    input: &Path,
+    output: &Path,
+    level: i32,
+    threads: u32,
+    force: bool,
+) -> Result<CompressOutcome> {
+    check_overwrite(output, force)?;
+    let data = fs::read(input).with_context(|| format!("reading input {}", input.display()))?;
+    ensure_parent_dir(output)?;
+    let file =
+        File::create(output).with_context(|| format!("creating output {}", output.display()))?;
+    let stored = compress_bytes_smart(&data, BufWriter::new(file), level, threads)?;
+    let output_bytes = fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+    Ok(CompressOutcome {
+        stored,
+        stats: IoStats {
+            input_bytes: data.len() as u64,
+            output_bytes,
+            output_path: output.to_path_buf(),
+        },
+    })
 }
 
 /// Decrypt a v5 container then decompress the inner v2 payload.
@@ -627,6 +736,7 @@ pub fn inspect_file(path: &Path) -> Result<ArchiveInfo> {
                 level: 0,
                 original_len: header.inner_len,
                 checksum: None,
+                method: None,
             },
             compressed_size,
             path: path.to_path_buf(),

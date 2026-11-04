@@ -7,6 +7,7 @@
 pub mod chunk;
 pub mod compress;
 pub mod crypto;
+pub mod delta;
 pub mod dict;
 pub mod format;
 pub mod grep;
@@ -15,6 +16,7 @@ pub mod progress;
 pub mod seal;
 pub mod serve;
 pub mod util;
+pub mod volumes;
 
 use std::{
     fs::{self, File},
@@ -31,22 +33,25 @@ pub use crate::chunk::{
 };
 pub use crate::compress::{
     choose_adaptive_level, compress_bytes, compress_bytes_dict, compress_bytes_dry_run,
-    compress_bytes_encrypted, compress_dir_recursive, compress_dir_recursive_ex, compress_file,
-    compress_file_dry_run, compress_file_encrypted, compress_file_opts, compress_file_opts_dict,
-    compress_reader, compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive,
+    compress_bytes_encrypted, compress_bytes_smart, compress_dir_recursive,
+    compress_dir_recursive_ex, compress_file, compress_file_dry_run, compress_file_encrypted,
+    compress_file_opts, compress_file_opts_dict, compress_file_smart, compress_reader,
+    compress_to_path, decompress_bytes_encrypted, decompress_dir_recursive,
     decompress_dir_recursive_ex, decompress_file, decompress_file_encrypted, decompress_file_opts,
     decompress_file_opts_dict, decompress_reader, decompress_reader_dict, decompress_to_path,
-    decompress_to_path_dict, inspect_file, ArchiveInfo, CountingSink, DryRunStats, IoStats, Preset,
-    ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL,
+    decompress_to_path_dict, inspect_file, ArchiveInfo, CompressOutcome, CountingSink, DryRunStats,
+    IoStats, Preset, ADAPTIVE_SAMPLE_SIZE, DEFAULT_LEVEL,
 };
 pub use crate::crypto::{
     decrypt_bytes, decrypt_file, encrypt_bytes, encrypt_file, inspect_encrypted, load_password,
     CryptoStats, EncryptParams, EncryptedHeader, EncryptionInfo, DEFAULT_M_COST, DEFAULT_P_COST,
     DEFAULT_T_COST, KDF_ARGON2ID,
 };
+pub use crate::delta::{apply_delta, build_delta, read_delta_archive, write_delta_archive};
 pub use crate::format::{
     is_pack_version, peek_version, read_header, write_header, write_header_v2, Header,
-    PackMemberInfo, HASH_LEN, MAGIC, VERSION, VERSION_V1, VERSION_V3, VERSION_V4, VERSION_V5,
+    PackMemberInfo, HASH_LEN, MAGIC, METHOD_STORE, METHOD_ZSTD, VERSION, VERSION_V1, VERSION_V3,
+    VERSION_V4, VERSION_V5, VERSION_V6,
 };
 pub use crate::grep::{grep_archive, GrepMatch, GrepResult, DEFAULT_GREP_MAX_SIZE};
 pub use crate::pack::{
@@ -66,6 +71,7 @@ pub use crate::util::{
     format_duration, html_escape, is_excluded, is_stdio_path, normalize_archive_path,
     ratio_percent, resolve_threads, safe_join, sha256, strip_path_components,
 };
+pub use crate::volumes::{join_bytes, join_parts, split_bytes, split_file, JoinStats, SplitStats};
 
 /// Doctor self-test result.
 #[derive(Debug, Clone, Serialize)]
@@ -342,6 +348,7 @@ mod tests {
                 level: 3,
                 original_len: text.len() as u64,
                 checksum: None,
+                method: None,
             },
         )?;
         let mut encoder = zstd::stream::Encoder::new(&mut container, 3)?;
@@ -497,6 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn smart_store_keeps_incompressible_bytes_and_still_round_trips() -> Result<()> {
+        let mut random = Vec::with_capacity(8192);
+        for i in 0..256_u32 {
+            random.extend_from_slice(&sha256(&i.to_le_bytes()));
+        }
+        let mut stored_container = Vec::new();
+        assert!(compress_bytes_smart(&random, &mut stored_container, 3, 1)?);
+        assert_eq!(stored_container[4], VERSION_V6);
+        let mut restored = Vec::new();
+        decompress_reader(Cursor::new(&stored_container), &mut restored, None)?;
+        assert_eq!(restored, random);
+
+        let text = b"smart compression still wins on repetition ".repeat(400);
+        let mut compressed = Vec::new();
+        assert!(!compress_bytes_smart(&text, &mut compressed, 3, 1)?);
+        assert_eq!(compressed[4], VERSION);
+        Ok(())
+    }
+
+    #[test]
     fn size_mismatch_fails() -> Result<()> {
         let text = b"short";
         let mut container = Vec::new();
@@ -507,6 +534,7 @@ mod tests {
                 level: 3,
                 original_len: 999,
                 checksum: None,
+                method: None,
             },
         )?;
         let mut encoder = zstd::stream::Encoder::new(&mut container, 3)?;

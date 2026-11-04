@@ -7,6 +7,7 @@
 //! actionable.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
@@ -69,6 +70,11 @@ fn help_lists_every_subcommand() {
         "update",
         "merge",
         "serve",
+        "hash",
+        "split",
+        "join",
+        "delta",
+        "patch",
     ] {
         assert!(help.contains(sub), "--help output is missing `{sub}`");
     }
@@ -991,5 +997,231 @@ fn hostile_pack_header_errors_instead_of_aborting() -> Result<()> {
             args[0]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn smart_stores_incompressible_bytes_and_round_trips() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("noise.bin");
+    let archive = temp.path().join("noise.rzst");
+    let restored = temp.path().join("restored.bin");
+    let mut data = vec![0_u8; 8192];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut data)?;
+    fs::write(&input, &data)?;
+
+    rzc()
+        .arg("compress")
+        .arg(&input)
+        .arg("--smart")
+        .arg("-o")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Smart store"));
+
+    let archive_bytes = fs::read(&archive)?;
+    assert_eq!(
+        archive_bytes[4], 6,
+        "incompressible input should use container v6"
+    );
+
+    rzc()
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-o")
+        .arg(&restored)
+        .assert()
+        .success();
+    assert_eq!(fs::read(&restored)?, data);
+    Ok(())
+}
+
+#[test]
+fn smart_keeps_v2_when_zstd_shrinks_the_file() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("sample.txt");
+    let archive = temp.path().join("sample.rzst");
+    fs::write(&input, sample_text())?;
+
+    rzc()
+        .arg("compress")
+        .arg(&input)
+        .arg("--smart")
+        .arg("-o")
+        .arg(&archive)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Smart store").not());
+
+    assert_eq!(fs::read(&archive)?[4], 2);
+    Ok(())
+}
+
+#[test]
+fn split_and_join_round_trip() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("payload.bin");
+    let parts = temp.path().join("parts");
+    let restored = temp.path().join("restored.bin");
+    let data = sample_text();
+    fs::write(&input, &data)?;
+
+    rzc()
+        .arg("split")
+        .arg(&input)
+        .arg("--size")
+        .arg("64")
+        .arg("-o")
+        .arg(&parts)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("part"));
+
+    rzc()
+        .arg("join")
+        .arg(&parts)
+        .arg("-o")
+        .arg(&restored)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Joined"));
+
+    assert_eq!(fs::read(&restored)?, data);
+    Ok(())
+}
+
+#[test]
+fn delta_and_patch_round_trip() -> Result<()> {
+    let temp = tempdir()?;
+    let old = temp.path().join("old.txt");
+    let new = temp.path().join("new.txt");
+    let patch = temp.path().join("change.rzst");
+    let restored = temp.path().join("restored.txt");
+    let old_bytes = sample_text();
+    let mut new_bytes = old_bytes.clone();
+    new_bytes.extend_from_slice(b"\nappended trailer that changes the file\n");
+    fs::write(&old, &old_bytes)?;
+    fs::write(&new, &new_bytes)?;
+
+    rzc()
+        .arg("delta")
+        .arg(&old)
+        .arg(&new)
+        .arg("-o")
+        .arg(&patch)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Delta"));
+
+    rzc()
+        .arg("patch")
+        .arg(&old)
+        .arg(&patch)
+        .arg("-o")
+        .arg(&restored)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Patched"));
+
+    assert_eq!(fs::read(&restored)?, new_bytes);
+
+    let wrong = temp.path().join("wrong.txt");
+    fs::write(&wrong, b"this is not the base file\n")?;
+    rzc()
+        .arg("patch")
+        .arg(&wrong)
+        .arg(&patch)
+        .arg("-o")
+        .arg(temp.path().join("bad.txt"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("base file does not match"));
+    Ok(())
+}
+
+#[test]
+fn split_join_delta_and_patch_emit_json() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("payload.bin");
+    let parts = temp.path().join("parts");
+    let restored = temp.path().join("restored.bin");
+    let data = sample_text();
+    fs::write(&input, &data)?;
+
+    rzc()
+        .args(["split", "--json", "--size", "1K"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&parts)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"parts\""));
+
+    rzc()
+        .args(["join", "--json"])
+        .arg(&parts)
+        .arg("-o")
+        .arg(&restored)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"total_bytes\""));
+
+    let changed = temp.path().join("changed.bin");
+    let patch = temp.path().join("change.rzst");
+    let patched = temp.path().join("patched.bin");
+    fs::write(&changed, b"a different payload for the delta json test\n")?;
+    rzc()
+        .args(["delta", "--json"])
+        .arg(&input)
+        .arg(&changed)
+        .arg("-o")
+        .arg(&patch)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"bytes\""));
+    rzc()
+        .args(["patch", "--json"])
+        .arg(&input)
+        .arg(&patch)
+        .arg("-o")
+        .arg(&patched)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"bytes\""));
+    assert_eq!(fs::read(&patched)?, fs::read(&changed)?);
+    Ok(())
+}
+
+#[test]
+fn hash_of_a_file_matches_the_decoded_archive() -> Result<()> {
+    let temp = tempdir()?;
+    let input = temp.path().join("note.txt");
+    let archived = temp.path().join("note.rzst");
+    let payload = b"harvest hollow";
+    fs::write(&input, payload)?;
+    rzc()
+        .args(["compress", "--force"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&archived)
+        .assert()
+        .success();
+    let digest = rust_file_compressor::sha256(payload);
+    let hex_digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    rzc()
+        .args(["hash", "--json"])
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(hex_digest.as_str()))
+        .stdout(predicate::str::contains("\"decoded\":false"));
+    rzc()
+        .args(["hash", "--decode", "--json"])
+        .arg(&archived)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(hex_digest.as_str()))
+        .stdout(predicate::str::contains("\"decoded\":true"));
     Ok(())
 }

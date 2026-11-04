@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0] — 2026-11-04
+
+### Added
+- **Smart store** — `rzc compress --smart` keeps a normal v2 zstd container when compression shrinks the file, and writes a v6 stored container when it does not. v6 adds one method byte (`0` zstd, `1` store) after the checksum. v4 stays the streaming pack. `--smart` cannot be combined with `--dictionary`, encryption, `--recursive`, or `--dry-run`.
+- **`rzc delta` / `rzc patch`** — build and apply a compressed delta between two files (32 MiB limit each side). The delta is an `RZD1` instruction stream inside a v2 container, so `decompress` yields the instructions, not the new file. `patch` rejects a base file whose SHA-256 does not match.
+- **`rzc split` / `rzc join`** — split a file into checksummed `RZCP` parts (`--size` accepts `K`/`M`/`G`) and join them back, including an `.rzst` archive.
+- **`rzc hash`** — SHA-256 of a file. `--decode` hashes the decompressed payload of a `.rzst` archive and accepts `--dictionary` when the archive needs one.
+- `--json` on `split`, `join`, `delta`, `patch`, and `hash`.
+
+### Changed
+- Version **0.8.0**
+- v1 through v5 stay readable. v6 is an extra single-file container.
+
 ## [0.7.0] — 2026-08-23
 
 ### Added
